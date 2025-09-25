@@ -1,0 +1,4 @@
+(executable
+ (name pi3)
+ (libraries owl)
+ (flags (:standard -w -a)))
