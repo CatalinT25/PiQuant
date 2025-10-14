@@ -20,10 +20,53 @@ type proc =
   | X of string                (* X gate*)
   | Y of string                (* Y gate*)
   | Z of string                (* Z gate*)
-  | CNOT of string * string    (* CNOT gate*)
-  | SWAP of string * string    (* SWAP gate*)
+  | CNOT of string             (* CNOT gate*)
+  | SWAP of string             (* SWAP gate*)
 
 
+(*----------Define the gate matrices:---------*)
+let hermitian m = Owl.Dense.Matrix.Z.transpose (Owl.Dense.Matrix.Z.conj m)
+
+let x_mat = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.} |];
+  [| Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.} |]
+|]
+
+let y_mat = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=(-1.)} |];
+  [| Complex.{re=0.; im=1.}; Complex.{re=0.; im=0.} |]
+|]
+
+let z_mat = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=(-1.); im=0.} |]
+|]
+
+let inv_sqrt2 = 1. /. Float.sqrt 2.0
+
+let h_mat = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=inv_sqrt2; im=0.}; Complex.{re=inv_sqrt2; im=0.} |];
+  [| Complex.{re=inv_sqrt2; im=0.}; Complex.{re=(-1. *. inv_sqrt2); im=0.} |]
+|]
+
+let cnot_mat = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.} |]
+|]
+
+let swap_mat = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.} |]
+|]
+
+let meas = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |]
+|]
 (* ---------- Fresh name generator ---------- *)
 
 let counter = ref 0
@@ -66,6 +109,14 @@ let rec string_of_proc p =
       "(ν " ^ x ^ ") " ^ string_of_proc p'
   | Rep p' ->
       "!" ^ string_of_proc p'
+  | H(a) ->
+      "H[" ^ a ^ "]"
+  | X(a) ->
+      "H[" ^ a ^ "]"
+  | Y(a) ->
+      "H[" ^ a ^ "]"
+  | Z(a) ->
+      "H[" ^ a ^ "]"
 
 (* ---------- Free names ---------- *)
 
@@ -185,15 +236,45 @@ let try_comm_in_list ps =
         else
           let pj = List.nth ps j in
           match (pi, pj) with
-          | (Out(a, b, rho, pout), In(a2, x, pin)) when a = a2 ->
+          (*| (Out(a, b, rho, pout), In(a2, x, pin)) when a = a2 ->
               let after_p = subst x b pin in
               let rest = build_rest i j in
               let new_list = pout :: after_p :: rest in
-              Some (rebuild_par new_list)
+              Some (rebuild_par new_list)  --previous Out-In evaluation*)
           | (In(a2, x, pin), Out(a, b, rho, pout)) when a = a2 ->
               let after_p = subst x b pin in
               let rest = build_rest i j in
               let new_list = pout :: after_p :: rest in
+              Some (rebuild_par new_list)
+          | (Out(a, b, rho, pout),H(x)) when a = x ->
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot h_mat rho) (hermitian h_mat), pout) in
+              let rest = build_rest i j in
+              let new_list = pout :: after_h :: rest in
+              Some (rebuild_par new_list)
+          | (Out(a, b, rho, pout),X(x)) when a = x ->
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot x_mat rho) (hermitian x_mat), pout) in
+              let rest = build_rest i j in
+              let new_list = pout :: after_h :: rest in
+              Some (rebuild_par new_list)
+          | (Out(a, b, rho, pout),Y(x)) when a = x ->
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot y_mat rho) (hermitian y_mat), pout) in
+              let rest = build_rest i j in
+              let new_list = pout :: after_h :: rest in
+              Some (rebuild_par new_list)
+          | (Out(a, b, rho, pout),Z(x)) when a = x ->
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot z_mat rho) (hermitian z_mat), pout) in
+              let rest = build_rest i j in
+              let new_list = pout :: after_h :: rest in
+              Some (rebuild_par new_list)
+          | (Out(a, b, rho, pout),SWAP(x)) when a = x ->
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot swap_mat rho) (hermitian swap_mat), pout) in
+              let rest = build_rest i j in
+              let new_list = pout :: after_h :: rest in
+              Some (rebuild_par new_list)
+          | (Out(a, b, rho, pout),CNOT(x)) when a = x ->
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot cnot_mat rho) (hermitian cnot_mat), pout) in
+              let rest = build_rest i j in
+              let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
           | _ -> loop_j (j+1)
       in
@@ -201,6 +282,44 @@ let try_comm_in_list ps =
   in
   loop_i 0
 
+(* --- try_comm_split_in_list: Out-In split producing weighted successors --- *)
+(* Returns Some [(p0, prob0); (p1, prob1)] when a matching Out(a,b,M, pout) & In(a,x,Pin)
+   is found. The replacement process for each branch is Rep(Out(a,"0",M, pout)) or Rep(Out(a,"1",M,pout))
+   inserted in place of the original pair. The two probabilities are computed
+   from the matrix M  *)
+let try_comm_split_in_list (ps : proc list) : (proc * float) list option =
+  let n = List.length ps in
+  let build_rest skip1 skip2 =
+    let rec aux k acc =
+      if k >= n then List.rev acc
+      else if k = skip1 || k = skip2 then aux (k+1) acc
+      else aux (k+1) (List.nth ps k :: acc)
+    in aux 0 []
+  in
+  let rec loop_i i =
+    if i >= n then None
+    else
+      let pi = List.nth ps i in
+      let rec loop_j j =
+        if j >= n then loop_i (i+1)
+        else if j = i then loop_j (j+1)
+        else
+          let pj = List.nth ps j in
+          match (pi, pj) with
+          | (Out(a, _b, m_out, pout), In(a2, _x, _pin)) when a = a2 ->
+              let rest = build_rest i j in
+              let rep0 = Rep (Out (a, "0", m_out, pout)) in
+              let rep1 = Rep (Out (a, "1", m_out, pout)) in
+              let p0 = rebuild_par (compact_par (rep0 :: rest)) in
+              let p1 = rebuild_par (compact_par (rep1 :: rest)) in
+              let prob0 = (Owl.Dense.Matrix.Z.trace(Owl.Dense.Matrix.Z.dot meas m_out)).re in
+              let prob1 = 1.0 -. prob0 in
+              Some [ (p0, prob0); (p1, prob1) ]
+          | _ -> loop_j (j+1)
+      in
+      loop_j 0
+  in
+  loop_i 0
 (* one-step reduction: returns Some p' if p -> p' in one step, else None *)
 let rec step (p : proc) : proc option =
   match p with
@@ -232,6 +351,49 @@ let rec step (p : proc) : proc option =
   | Rep p' ->
       (* !P -> P | !P *)
       Some (Par (p', Rep p'))
+
+(* --- step_choices returns a list of (proc * probability) successors --- *)
+(* For deterministic/unweighted steps we use probability = 1.0 *)
+let rec step_choices (p : proc) : (proc * float) list =
+  match p with
+  | Nil -> []
+  | Out(_,_,_,_) -> []
+  | In(_,_,_) -> []
+  (*| MatProc(_,_,_) -> []     by itself doesn't reduce unless paired *)
+  | H(_) -> []
+  | X(_) -> []
+  | Y(_) -> []
+  | Z(_) -> []
+  | CNOT(_) -> []
+  | SWAP(_) -> []
+  | Par(_,_) ->
+      let parts = flatten_par p |> compact_par in
+      (* 1) special split-communication (returns two weighted alternatives) *)
+      (match try_comm_split_in_list parts with
+       | Some branches -> branches
+       | None ->
+           (* 2) normal single communication or MatProc multiplication *)
+           (match try_comm_in_list parts with
+            | Some p' -> [ (p', 1.0) ]
+            | None ->
+                (* 3) otherwise, collect inner component choices *)
+                let rec collect acc_prefix = function
+                  | [] -> []
+                  | q::qs ->
+                      let inner = step_choices q in
+                      let this_results =
+                        List.map (fun (q', prob) ->
+                          (rebuild_par (compact_par (List.rev_append acc_prefix (q' :: qs))), prob)
+                        ) inner
+                      in
+                      this_results @ (collect (q::acc_prefix) qs)
+                in
+                collect [] parts))
+  | New (x, p') ->
+      List.map (fun (p'', prob) -> (New (x, p''), prob)) (step_choices p')
+  | Rep p' ->
+      (* deterministic unfolding *)
+      [ (Par (p', Rep p'), 1.0) ]
 
 (* ---------- Multi-step reduction (with limit) ---------- *)
 
@@ -288,6 +450,12 @@ let example3 =
       )
      )
 
+let example4 =
+  Par(
+    Out("a","b",m, Nil),
+    H("a")
+  )
+
 (* Entry point for testing *)
 let () =
   Printf.printf "Example1 start: %s\n%!" (string_of_proc example1);
@@ -295,4 +463,7 @@ let () =
   Printf.printf "\nExample2 start: %s\n%!" (string_of_proc example2);
   run_steps ~max_steps:6 example2;
   Printf.printf "\nExample3 start: %s\n%!" (string_of_proc example3);
-  run_steps ~max_steps:6 example3
+  run_steps ~max_steps:6 example3;
+  Printf.printf "\nExample4 start: %s\n%!" (string_of_proc example4);
+  run_steps ~max_steps:6 example4;
+
