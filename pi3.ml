@@ -5,7 +5,8 @@
 (* open Owl *)
 
 module S = Set.Make(String)
-
+open Str
+module C = Owl.Dense.Matrix.Z
 type name = string
 
 (* Process syntax (AST) *)
@@ -67,6 +68,178 @@ let meas = Owl.Dense.Matrix.Z.of_arrays [|
   [| Complex.{re=1.; im=0.}; Complex.{re=0.; im=0.} |];
   [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |]
 |]
+
+
+(*Tensor product function:*)
+
+let id2 = C.eye 2
+
+let tensor_c a b =
+  let ra, ca = C.shape a in
+  let rb, cb = C.shape b in
+  let result = C.zeros (ra * rb) (ca * cb) in
+  for i = 0 to ra - 1 do
+    for j = 0 to ca - 1 do
+      let aij = C.get a i j in
+      let subblock = C.(aij $* b) in
+      C.set_slice
+        [ [i * rb; (i + 1) * rb - 1]; [j * cb; (j + 1) * cb - 1] ]
+        result
+        subblock
+    done
+  done;
+  result
+
+(*Apply Hadamard on a qubit (j) in an n-qubit state*)
+let hadamard_on_qubit n j =
+  let op = ref (if j = 0 then h_mat else id2) in
+  for i = 1 to n - 1 do
+    let next =
+      if i = j then h_mat else id2
+    in
+    op := tensor_c !op next
+  done;
+  !op
+
+let x_on_qubit n j =
+  let op = ref (if j = 0 then x_mat else id2) in
+  for i = 1 to n - 1 do
+    let next =
+      if i = j then x_mat else id2
+    in
+    op := tensor_c !op next
+  done;
+  !op
+
+let y_on_qubit n j =
+  let op = ref (if j = 0 then y_mat else id2) in
+  for i = 1 to n - 1 do
+    let next =
+      if i = j then h_mat else id2
+    in
+    op := tensor_c !op next
+  done;
+  !op
+
+let z_on_qubit n j =
+  let op = ref (if j = 0 then z_mat else id2) in
+  for i = 1 to n - 1 do
+    let next =
+      if i = j then z_mat else id2
+    in
+    op := tensor_c !op next
+  done;
+  !op
+
+(*SWAP applied at qubits j, j+1*)
+let swap_at_qubit n j =
+   let op = ref (if j = 0 then swap_mat else id2) in
+  for i = 1 to n - 1 do
+    let next =
+      if i = j then swap_mat else id2
+    in
+    op := tensor_c !op next
+  done;
+  !op
+
+(* compute number of qubits n from rho dimension (rho is 2^n x 2^n) *)
+let num_qubits_of_rho (rho : C.mat) : int =
+  let dim, _ = C.shape rho in
+  let rec find k =
+    if (1 lsl k) = dim then k else find (k + 1)
+  in
+  find 0
+
+(* Build a full-system unitary U that places a 2-qubit gate 'twoq' at positions p and p+1.
+   Qubit order: left-to-right indices 0 .. n-1. *)
+let build_two_qubit_embed (n : int) (p : int) (twoq : C.mat) : C.mat =
+  if p < 0 || p > n - 2 then invalid_arg "build_two_qubit_embed: invalid position";
+  let u = ref (C.eye 1) in
+  let pos = ref 0 in
+  while !pos < n do
+    if !pos = p then (
+      (* place the 2-qubit gate and skip the next logical qubit *)
+      u := tensor_c !u twoq;
+      pos := !pos + 2
+    ) else (
+      u := tensor_c !u id2;
+      pos := !pos + 1
+    )
+  done;
+  !u
+
+(* apply full-system unitary U to density matrix rho: returns U * rho * U† *)
+let apply_unitary_to_rho (u : C.mat) (rho : C.mat) : C.mat =
+  let u_dag = C.transpose (C.conj u) in
+  let tmp = C.(u *@ rho) in
+  C.(tmp *@ u_dag)
+
+(* Main function: apply a 2-qubit gate 'gate' on logical qubits (i, j) with j > i,
+   using swaps to bring j adjacent to i, apply gate on (i, i+1), then swap back. *)
+let cnot_at_qubits (rho : C.mat) (i : int) (j : int) : C.mat =
+  if j <= i then invalid_arg "cnot_at_qubits: require j > i";
+  let n = num_qubits_of_rho rho in
+  if i < 0 || j >= n then invalid_arg "cnot_at_qubits: qubit index out of range";
+  (* mutable rho to update in the loops *)
+  let rho_ref = ref rho in
+
+  (* Move qubit j down towards i *)
+  for k = j downto (i + 1) do
+    if k = i + 1 then (
+      (* apply CNOT (or any 2-qubit gate; here we use cnot_gate) at (i, i+1) *)
+      let u = build_two_qubit_embed n i cnot_mat in
+      rho_ref := apply_unitary_to_rho u !rho_ref
+    ) else (
+      (* swap between (k-1, k) *)
+      let p = k - 1 in
+      let u = build_two_qubit_embed n p swap_mat in
+      rho_ref := apply_unitary_to_rho u !rho_ref
+    )
+  done;
+
+  (* Move the qubit back to its original position *)
+  for k = (i + 2) to j do
+    let p = k - 1 in
+    let u = build_two_qubit_embed n p swap_mat in
+    rho_ref := apply_unitary_to_rho u !rho_ref
+  done;
+
+  !rho_ref
+  
+(*=============================================*)
+  
+(*Channel name splitting function:*)
+(* split a string into ["a1"; "x34"; ...] *)
+let split_alpha_num s =
+  let re = regexp "[a-zA-Z]+[0-9]+" in
+  let rec aux pos acc =
+    if string_match re s pos then
+      let m = matched_string s in
+      let next_pos = match_end () in
+      aux next_pos (m :: acc)
+    else List.rev acc
+  in
+  aux 0 []
+
+(*In case List.find is not available:*)
+let find_index p lst =
+  let rec aux i = function
+    | [] -> None
+    | x :: xs -> if p x then Some i else aux (i + 1) xs
+  in
+  aux 0 lst
+
+(* find indices of tokens in s2 that appear in s1 *)
+let positions_in_s1 s1 s2 =
+  let tokens1 = split_alpha_num s1 in
+  let tokens2 = split_alpha_num s2 in
+  List.filter_map
+    (fun tok2 ->
+       match find_index ((=) tok2) tokens1 with
+       | Some idx -> Some idx
+       | None -> None)
+    tokens2
+
 (* ---------- Fresh name generator ---------- *)
 
 let counter = ref 0
