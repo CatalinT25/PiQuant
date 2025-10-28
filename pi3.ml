@@ -13,6 +13,7 @@ type name = string
 type proc =
   | Nil                        (* 0 *)
   | Out of name * name * Owl.Dense.Matrix.Z.mat * proc  (* a<b,rho>.P *)
+  | Out_classic of name * name * proc (*the classical a<b>.P*)
   | In  of name * string * proc (* a(x).P -- binder is the string *)
   | Par of proc * proc         (* P | Q *)
   | New of string * proc       (* (ν x) P *)
@@ -69,6 +70,17 @@ let meas = Owl.Dense.Matrix.Z.of_arrays [|
   [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=0.} |]
 |]
 
+(*Function for the second component of a list*)
+let second_comp lst =
+  match lst with
+  | _ :: x2 :: _ -> x2
+  | _ -> 0
+
+(*Function for the first component of a list*)
+let first_comp lst =
+  match lst with
+  | x2 :: _ -> x2
+  | _ -> 0
 
 (*Tensor product function:*)
 
@@ -206,6 +218,30 @@ let cnot_at_qubits (rho : C.mat) (i : int) (j : int) : C.mat =
 
   !rho_ref
   
+(* ========================================================== *)
+(*     General SWAP between non-adjacent qubits i and j       *)
+(* ========================================================== *)
+
+let swap_qubits (rho : C.mat) (i : int) (j : int) : C.mat =
+  if j <= i then invalid_arg "swap_qubits: require j > i";
+  let n = num_qubits_of_rho rho in
+  if i < 0 || j >= n then invalid_arg "swap_qubits: qubit index out of range";
+
+  let rho_ref = ref rho in
+
+  (* Move qubit j leftwards until it's in position i *)
+  for k = j downto (i + 1) do
+    let u = build_two_qubit_embed n (k - 1) swap_mat in
+    rho_ref := apply_unitary_to_rho u !rho_ref
+  done;
+
+  (* Move qubit i (which has now been displaced) rightwards to j's old position *)
+  for k = (i + 1) to j do
+    let u = build_two_qubit_embed n (k - 1) swap_mat in
+    rho_ref := apply_unitary_to_rho u !rho_ref
+  done;
+
+  !rho_ref
 (*=============================================*)
   
 (*Channel name splitting function:*)
@@ -420,22 +456,38 @@ let try_comm_in_list ps =
               let new_list = pout :: after_p :: rest in
               Some (rebuild_par new_list)
           | (Out(a, b, rho, pout),H(x)) when a = x ->
-              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot h_mat rho) (hermitian h_mat), pout) in
+              let qubit_index = positions_in_s1 a x in
+              let int_index = first_comp qubit_index in 
+              let qubit_list = split_alpha_num a in
+              let n_qubits = List.length qubit_list in 
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot (hadamard_on_qubit n_qubits int_index) rho) (hermitian (hadamard_on_qubit n_qubits int_index)), pout) in
               let rest = build_rest i j in
               let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
           | (Out(a, b, rho, pout),X(x)) when a = x ->
-              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot x_mat rho) (hermitian x_mat), pout) in
+              let qubit_index = positions_in_s1 a x in
+              let int_index = first_comp qubit_index in 
+              let qubit_list = split_alpha_num a in
+              let n_qubits = List.length qubit_list in 
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot (x_on_qubit n_qubits int_index) rho) (hermitian (x_on_qubit n_qubits int_index)), pout) in
               let rest = build_rest i j in
               let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
           | (Out(a, b, rho, pout),Y(x)) when a = x ->
-              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot y_mat rho) (hermitian y_mat), pout) in
+              let qubit_index = positions_in_s1 a x in
+              let int_index = first_comp qubit_index in 
+              let qubit_list = split_alpha_num a in
+              let n_qubits = List.length qubit_list in 
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot (y_on_qubit n_qubits int_index) rho) (hermitian (y_on_qubit n_qubits int_index)), pout) in
               let rest = build_rest i j in
               let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
           | (Out(a, b, rho, pout),Z(x)) when a = x ->
-              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot z_mat rho) (hermitian z_mat), pout) in
+              let qubit_index = positions_in_s1 a x in
+              let int_index = first_comp qubit_index in 
+              let qubit_list = split_alpha_num a in
+              let n_qubits = List.length qubit_list in 
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot (z_on_qubit n_qubits int_index) rho) (hermitian (z_on_qubit n_qubits int_index)), pout) in
               let rest = build_rest i j in
               let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
@@ -445,7 +497,12 @@ let try_comm_in_list ps =
               let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
           | (Out(a, b, rho, pout),CNOT(x)) when a = x ->
-              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot cnot_mat rho) (hermitian cnot_mat), pout) in
+              let qubit_index = positions_in_s1 a x in
+              let int_index1 = first_comp qubit_index in
+              let int_index2 = second_comp qubit_index in 
+              let qubit_list = split_alpha_num a in
+              let n_qubits = List.length qubit_list in 
+              let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot (cnot_at_qubits rho int_index1 int_index2) rho) (hermitian (cnot_at_qubits rho int_index1 int_index2)), pout) in
               let rest = build_rest i j in
               let new_list = pout :: after_h :: rest in
               Some (rebuild_par new_list)
@@ -581,16 +638,45 @@ let rec step_choices (p : proc) : (proc * float) list =
 
 
 
-let run_steps ?(max_steps=10) p =
+(*)let run_steps ?(max_steps=10) p =
   let rec aux n q =
     if n > max_steps then ()
     else (
-      Printf.printf "Step %d: %s\n%!" (n) (string_of_proc q);
-      match step q with
-      | None -> Printf.printf "No more reductions.\n%!"
-      | Some q' -> aux (n+1) q')
-  in aux 0 p
+      Printf.printf "Step %d: %s\n%!" n (string_of_proc q);
+      match step_choices q with
+      | [] ->
+          Printf.printf "No more reductions.\n%!"
+      | choices ->
+          List.iteri (fun i (p', prob) ->
+            Printf.printf "  Choice %d (prob=%.3f): %s\n%!" i prob (string_of_proc p')
+          ) choices;
+          (* For simplicity, just pick the first choice for continuation *)
+          let (next_proc, _) = first_comp choices in
+          aux (n+1) next_proc
+    )
+  in
+  aux 0 p *)
 
+let run_all_branches ?(max_depth=5) p =
+  let rec explore depth prob_so_far proc =
+    Printf.printf "%sProcess (depth %d, cumulative prob = %.5f): %s\n%!"
+      (String.make (2 * depth) ' ')
+      depth prob_so_far
+      (string_of_proc proc);
+    if depth >= max_depth then
+      Printf.printf "%sReached max depth.\n%!" (String.make (2 * depth) ' ')
+    else
+      match step_choices proc with
+      | [] ->
+          Printf.printf "%sNo further reductions.\n%!" (String.make (2 * depth) ' ')
+      | choices ->
+          List.iteri (fun i (p', prob) ->
+            Printf.printf "%sBranch %d (prob = %.4f):\n%!"
+              (String.make (2 * (depth + 1)) ' ') i prob;
+            explore (depth + 1) (prob_so_far *. prob) p'
+          ) choices
+  in
+  explore 0 1.0 p
 (* Example 1:
    a<b>.0 | a(x).x<c>.0
    After communication: 0 | b<c>.0  => b<c>.0
@@ -632,11 +718,11 @@ let example4 =
 (* Entry point for testing *)
 let () =
   Printf.printf "Example1 start: %s\n%!" (string_of_proc example1);
-  run_steps ~max_steps:5 example1;
+  run_all_branches ~max_depth:5 example1;
   Printf.printf "\nExample2 start: %s\n%!" (string_of_proc example2);
-  run_steps ~max_steps:6 example2;
+  run_all_branches ~max_depth:6 example2;
   Printf.printf "\nExample3 start: %s\n%!" (string_of_proc example3);
-  run_steps ~max_steps:6 example3;
+  run_all_branches ~max_depth:6 example3;
   Printf.printf "\nExample4 start: %s\n%!" (string_of_proc example4);
-  run_steps ~max_steps:6 example4;
+  run_all_branches ~max_depth:6 example4;
 
