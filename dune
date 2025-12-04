@@ -1,4 +1,6 @@
 (executable
- (name pi3)
- (libraries owl)
- (flags (:standard -w -a)))
+ (name repl)                ; produces pi_repl.exe
+ (modules pi3 repl)             ; compile pi3.ml then repl.ml
+ (libraries owl str)               ; use Owl
+ (flags (:standard -w -a))
+)
