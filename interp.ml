@@ -102,8 +102,28 @@ let read_complete_input prompt =
 
 (* Main loop *)
 let () =
-  Printf.printf "Welcome to the PiQuant interpreter!  Paste a process (matrices may span lines).\n";
-  Printf.printf "Commands: :store | :set <name> <true|false> | :clear\n%!";
+  Printf.printf 
+       " 
+     @@@@@@@@@@@@@@@@@@@@@@@  
+  @@@@@@@@@@@@@@@@@@@@@@@@@@  
+ @@@      ++         ++       
+                   +++        
+      +++++       ++++        
+      ++++                    Welcome to the PiQuant interpreter!  Paste a process (matrices may span lines).
+                +++++         
+     +++++               
+                +++++         Commands: :store | :set <name> <true|false> | :clear | :example1 up to :example4
+      ++++                    
+                  ++++        
+       ++++                
+                   +++        
+         ++                
+         +++         ++       
+          ++         ++       
+                                                                         
+                        \n";
+  (*Printf.printf "Welcome to the PiQuant interpreter!  Paste a process (matrices may span lines).\n";
+  Printf.printf "Commands: :store | :set <name> <true|false> | :clear\n%!";*)
   try
     while true do
       try

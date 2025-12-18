@@ -1342,8 +1342,8 @@ let rec parse_proc (s : string) : proc =
         ps
 (* Entry point for testing *)
 let m = Owl.Dense.Matrix.Z.of_arrays [|
-  [| Complex.{re=1.; im=2.}; Complex.{re=3.; im=(-4.)} |];
-  [| Complex.{re=5.; im=6.}; Complex.{re=7.; im=8.} |]
+  [| Complex.{re=0.5; im=0.}; Complex.{re=0.5; im=(0.)} |];
+  [| Complex.{re=0.5; im=0.}; Complex.{re=0.5; im=0.} |]
 |];;
 
 let mat_st_one = Owl.Dense.Matrix.Z.of_arrays [|
