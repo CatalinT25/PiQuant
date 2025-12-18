@@ -14,5 +14,7 @@ opam switch create 5.4.0
 eval $(opam env)
 
 Now, in the folder where you downloaded the project files, in a terminal, run:
+
 dune build 
+
 dune exec repl.exe
