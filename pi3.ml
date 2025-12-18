@@ -8,7 +8,58 @@ module S = Set.Make(String)
 open Str
 module C = Owl.Dense.Matrix.Z
 type name = string
-type expr = bool
+
+(* Bool syntax and helper functions - for If *)
+type bool_env = (string * bool) list
+
+(* ---------- Global classical boolean store ---------- *)
+
+let classical_store : (string * bool) list ref = ref []
+
+let rec lookup_bool x env =
+  match env with
+  | [] -> None
+  | (y,v)::ys -> if x = y then Some v else lookup_bool x ys
+
+type bexp =
+  | BVar of string
+  | BConst of bool
+  | And of bexp * bexp
+  | Or  of bexp * bexp
+  | Not of bexp
+
+let rec eval_bexp (e : bexp) : bool option =
+  match e with
+  | BConst b -> Some b
+  | BVar x -> lookup_bool x !classical_store
+  | And (e1,e2) ->
+      (match eval_bexp e1, eval_bexp e2 with
+       | Some b1, Some b2 -> Some (b1 && b2)
+       | _ -> None)
+  | Or (e1,e2) ->
+      (match eval_bexp e1, eval_bexp e2 with
+       | Some b1, Some b2 -> Some (b1 || b2)
+       | _ -> None)
+  | Not e ->
+      (match eval_bexp e with
+       | Some b -> Some (not b)
+       | None -> None)
+
+
+let bit_to_bool = function
+  | "0" -> false
+  | "1" -> true
+  | _ -> failwith "invalid classical bit"
+
+let classical_env : bool_env ref = ref []
+
+let set_store lst =
+  classical_store := lst
+
+let set_bool name value =
+  classical_store := (name, value) ::
+    List.remove_assoc name !classical_store
+
 
 (* Process syntax (AST) *)
 type proc =
@@ -25,7 +76,7 @@ type proc =
   | Z of string                (* Z gate*)
   | CNOT of string             (* CNOT gate*)
   | SWAP of string             (* SWAP gate*)
-  | If of expr * proc * proc                (* if expr then p else q *)
+  | If of bexp * proc * proc                (* if bexp then p else q *)
 
 
 
@@ -301,6 +352,7 @@ let partial_trace (rho : C.mat) (trace_qubit : int) : C.mat =
      - post = (P_full * rho_moved * P_full) / p   (if p > 0)
      - reduced = partial_trace post over qubit 0 (the measured qubit)
    Returns: (p : float, reduced_rho : M.mat)
+   Similar for the |1><1| case
 *)
 let measure_qubit_zero_projector (rho : C.mat) (i : int) : float * C.mat =
   (* sanity checks and helpers *)
@@ -341,6 +393,39 @@ let measure_qubit_zero_projector (rho : C.mat) (i : int) : float * C.mat =
 
       (p_real, reduced)
     end
+
+(*Analogous for the |1><1| case: *)    
+let measure_qubit_one_projector (rho : C.mat) (i : int)
+  : float * C.mat =
+  let n = num_qubits_of_rho rho in
+
+  (* move qubit i to position 0 *)
+  let rho_moved = ref rho in
+  for k = i downto 1 do
+    let u = build_two_qubit_embed n (k-1) swap_mat in
+    rho_moved := apply_unitary_to_rho u !rho_moved
+  done;
+
+  (* |1><1| projector *)
+  let p11 =
+    C.of_arrays
+      [| [| Complex.zero; Complex.zero |];
+         [| Complex.zero; Complex.one  |] |]
+  in
+  let proj = build_one_qubit_embed n 0 p11 in
+
+  let prod = C.(proj *@ !rho_moved) in
+  let p1c = C.trace prod in
+  let p1 = p1c.Complex.re in
+
+  if p1 <= 0. then
+    let dim = 1 lsl (n-1) in
+    (0., C.zeros dim dim)
+  else
+    let post = C.(proj *@ !rho_moved *@ proj /$ p1c) in
+    let reduced = partial_trace post 0 in
+    (p1, reduced)
+
   
 (*Channel name splitting function:*)
 (* split a string into ["a1"; "x34"; ...] *)
@@ -402,8 +487,17 @@ let to_string_complex_matrix (m : Owl.Dense.Matrix.Z.mat) : string =
 
 (* ---------- Pretty printing ---------- *)
 
-let string_of_expr e =
-   if e then "true" else "false" 
+let rec string_of_bexp e =
+  match e with
+  | BConst true  -> "true"
+  | BConst false -> "false"
+  | BVar x -> x
+  | And (e1, e2) ->
+      "(" ^ string_of_bexp e1 ^ " && " ^ string_of_bexp e2 ^ ")"
+  | Or (e1, e2) ->
+      "(" ^ string_of_bexp e1 ^ " || " ^ string_of_bexp e2 ^ ")"
+  | Not e ->
+      "!" ^ string_of_bexp e
 
 let rec string_of_proc p =
   let par a b = "(" ^ a ^ " | " ^ b ^ ")" in
@@ -433,9 +527,10 @@ let rec string_of_proc p =
       "SWAP[" ^ a ^ "]"
   | Out_classic(a,b,p') ->
        a ^ "<" ^ b ^ ">." ^ string_of_proc p'
-  | If(e, p1, p2) ->
-       "If "^ string_of_expr e ^ " then " ^ string_of_proc p1 ^ " else " ^ string_of_proc p2
-  
+  | If (e, p1, p2) ->
+      "if " ^ string_of_bexp e
+      ^ " then " ^ string_of_proc p1
+      ^ " else " ^ string_of_proc p2
 
 (* ---------- Free names ---------- *)
 
@@ -555,11 +650,6 @@ let try_comm_in_list ps =
         else
           let pj = List.nth ps j in
           match (pi, pj) with          
-          | (In(a2, x, pin), Out(a, b, rho, pout)) when a = a2 ->
-              let after_p = subst x b pin in
-              let rest = build_rest i j in
-              let new_list = pout :: after_p :: rest in
-              Some (rebuild_par new_list)
           | (Out(a, b, rho, pout),H(x)) ->
               let pos_list = positions_in_s1 a x in
               (match pos_list with
@@ -633,6 +723,24 @@ let try_comm_in_list ps =
                    let rest = build_rest i j in
                    Some (rebuild_par (pout :: after_cnot :: rest))
                | None -> loop_j (j+1))
+          | (Rep (Out_classic (a, v, pout)), In (a2, x, pin))
+              when a = a2 ->
+                 let rest = build_rest i j in
+                 let pin' = subst x v pin in
+                 Some
+                   (rebuild_par
+                      (compact_par
+                         (Rep (Out_classic (a, v, pout)) :: pin' :: rest)))
+          | (In (a2, x, pin), Rep (Out_classic (a, v, pout)))
+             when a = a2 ->
+                 let rest = build_rest i j in
+                 let pin' = subst x v pin in
+                 Some
+                  (rebuild_par
+                     (compact_par
+                        (Rep (Out_classic (a, v, pout)) :: pin' :: rest)))
+          | _ ->
+              loop_j (j+1)
       in
       loop_j 0
   in
@@ -643,8 +751,14 @@ let try_comm_in_list ps =
    is found. The replacement process for each branch is Rep(Out_classic(a,"0", pout)) or Rep(Out_classic(a,"1",pout))
    inserted in place of the original pair. The two probabilities are computed
    from the matrix rho  *)
+let remove_qubit_from_channel a q =
+  split_alpha_num a
+  |> List.filter (fun t -> t <> q)
+  |> String.concat ""
+  
 let try_comm_split_in_list (ps : proc list) : (proc * float) list option =
   let n = List.length ps in
+
   let build_rest skip1 skip2 =
     let rec aux k acc =
       if k >= n then List.rev acc
@@ -652,6 +766,7 @@ let try_comm_split_in_list (ps : proc list) : (proc * float) list option =
       else aux (k+1) (List.nth ps k :: acc)
     in aux 0 []
   in
+
   let rec loop_i i =
     if i >= n then None
     else
@@ -662,20 +777,55 @@ let try_comm_split_in_list (ps : proc list) : (proc * float) list option =
         else
           let pj = List.nth ps j in
           match (pi, pj) with
-          | (Out(a, _b, m_out, pout), In(a2, _x, _pin)) when a = a2 ->
+          | (Out(a, b, rho, pout), In(a2, x, pin))
+            when positions_in_s1 a a2 <> [] ->
+
+              let idx = List.hd (positions_in_s1 a a2) in
+              let qubit = a2 in
+
+              let (p0, rho0) = measure_qubit_zero_projector rho idx in
+              let (p1, rho1) = measure_qubit_one_projector  rho idx in
+
+              let a_rem = remove_qubit_from_channel a qubit in
               let rest = build_rest i j in
-              let rep0 = Rep (Out_classic (a, "0", pout)) in
-              let rep1 = Rep (Out_classic (a, "1", pout)) in
-              let p0 = rebuild_par (compact_par (rep0 :: rest)) in
-              let p1 = rebuild_par (compact_par (rep1 :: rest)) in
-              let prob0 = (Owl.Dense.Matrix.Z.trace(Owl.Dense.Matrix.Z.dot meas m_out)).re in
-              let prob1 = 1.0 -. prob0 in
-              Some [ (p0, prob0); (p1, prob1) ]
+
+              let mk_branch bit prob rho_red =
+                if prob <= 0. then None
+                else
+                  let quantum =
+                    if a_rem = "" then []
+                    else [Out(a_rem, b, rho_red, pout)]
+                  in
+                  let classical =
+                    Rep (Out_classic (qubit, bit, Nil))
+                  in
+                  let proc =
+                    rebuild_par
+                      (compact_par
+                         (classical
+                          :: quantum
+                          @ subst x bit pin
+                          :: rest))
+                  in
+                  Some (proc, prob)
+              in
+
+              let branches =
+                List.filter_map Fun.id
+                  [ mk_branch "0" p0 rho0
+                  ; mk_branch "1" p1 rho1 ]
+              in
+
+              Some branches
+
           | _ -> loop_j (j+1)
       in
       loop_j 0
   in
   loop_i 0
+
+
+
 (* one-step reduction: returns Some p' if p -> p' in one step, else None *)
 let rec step (p : proc) : proc option =
   match p with
@@ -704,13 +854,12 @@ let rec step (p : proc) : proc option =
       (match step p' with
        | Some p'' -> Some (New (x, p''))
        | None -> None)
-  | Rep p' ->
-      (* !P -> P | !P *)
-      Some (Par (p', Rep p'))
+  | Rep _ ->
+      None
 
 (* --- step_choices returns a list of (proc * probability) successors --- *)
 (* For deterministic/unweighted steps we use probability = 1.0 *)
-let rec step_choices (p : proc) : (proc * float) list =
+(*let rec step_choices (p : proc) : (proc * float) list =
   match p with
   | Nil -> []
   | Out(_,_,_,_) -> []
@@ -754,7 +903,62 @@ let rec step_choices (p : proc) : (proc * float) list =
   | Rep p' ->
       (* deterministic unfolding *)
       [ (Par (p', Rep p'), 1.0) ]
+*)
+let rec step_choices (p : proc) : (proc * float) list =
+  match p with
+  | Nil -> []
+  | Out(_,_,_,_) -> []
+  | Out_classic(_,_,_) -> []
+  | In(_,_,_) -> []
+  | H(_) -> []
+  | X(_) -> []
+  | Y(_) -> []
+  | Z(_) -> []
+  | CNOT(_) -> []
+  | SWAP(_) -> []
 
+  | If (cond, p_then, p_else) ->
+      (match eval_bexp cond with
+     | Some true  -> [ (p_then, 1.0) ]
+     | Some false -> [ (p_else, 1.0) ]
+     | None -> [])
+
+  | Par(_,_) ->
+      let parts = compact_par (flatten_par p) in
+
+    (* 1) gates / deterministic evolution *)
+    (match try_comm_in_list parts with
+     | Some p' -> [ (p', 1.0) ]
+     | None ->
+
+    (* 2) measurement *)
+    match try_comm_split_in_list parts with
+    | Some branches -> branches
+    | None ->
+
+    (* 3) interleaving *)
+    let rec collect acc = function
+      | [] -> []
+      | q :: qs ->
+          let inner = step_choices q in
+          let lifted =
+            List.map
+              (fun (q', prob) ->
+                 ( rebuild_par
+                     (compact_par (List.rev_append acc (q' :: qs))),
+                   prob ))
+              inner
+          in
+          lifted @ collect (q :: acc) qs
+    in
+    collect [] parts)
+
+
+  | New (x, p') ->
+      List.map (fun (p'', prob) -> (New (x, p''), prob)) (step_choices p')
+
+  | Rep _ ->
+      []
 (* ---------- Multi-step reduction (with limit) ---------- *)
 
 (*let rec multi_step ?(limit=100) p =
@@ -787,26 +991,23 @@ let rec step_choices (p : proc) : (proc * float) list =
   in
   aux 0 p *)
 
-let run_all_branches ?(max_depth=5) p =
-  let rec explore depth prob_so_far proc =
-    Printf.printf "%sProcess (depth %d, cumulative prob = %.5f): %s\n%!"
-      (String.make (2 * depth) ' ')
-      depth prob_so_far
+let run_all_branches p =
+  let rec explore prob_so_far proc =
+    Printf.printf "Process (cumulative prob = %.5f): %s\n%!"
+      prob_so_far
       (string_of_proc proc);
-    if depth >= max_depth then
-      Printf.printf "%sReached max depth.\n%!" (String.make (2 * depth) ' ')
-    else
-      match step_choices proc with
-      | [] ->
-          Printf.printf "%sNo further reductions.\n%!" (String.make (2 * depth) ' ')
-      | choices ->
-          List.iteri (fun i (p', prob) ->
-            Printf.printf "%sBranch %d:\n%!"
-              (String.make (2 * (depth + 1)) ' ') i;
-            explore (depth + 1) (prob_so_far *. prob) p'
-          ) choices
+
+    match step_choices proc with
+    | [] ->
+        Printf.printf "No further reductions.\n%!"
+    | choices ->
+        List.iteri
+          (fun i (p', prob) ->
+             Printf.printf "Branch %d:\n%!" i;
+             explore (prob_so_far *. prob) p')
+          choices
   in
-  explore 0 1.0 p
+  explore 1.0 p
 (* Example 1:
    a<b>.0 | a(x).x<c>.0
    After communication: 0 | b<c>.0  => b<c>.0
@@ -822,34 +1023,6 @@ let mat_st_one = Owl.Dense.Matrix.Z.of_arrays [|
   [| Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.} |]
 |]
 
-(*Example 1: A simple measurement*)
-let example1 =
-  Par(
-    Out("a","b",m, Nil),
-    In("a","x", Nil)
-  )
-
-(* Example 2: Apply X to |1>, then measure *)
-let example2 =
-  Par(
-    Par(Out("a","b",mat_st_one, Nil), X("a")),  
-    In("a","x", Nil)
-  )
-
-(* Example 3: X gate *)
-let example3 =
-  Par(
-    Out("a","b",m, Nil),
-    X("a")
-  )
-
-(*Example 4: H gate*)
-let example4 =
-  Par(
-    Out("a","b",m, Nil),
-    H("a")
-  )
-
 
 
 
@@ -857,33 +1030,6 @@ let example4 =
 (*===Parser code below==========*)
 (*==============================*)
 
-(*
-let tokenize (s : string) : string list =
-  let separators = ['('; ')'; ','; '.'; '|'] in
-  let buf = Buffer.create 16 in
-  let tokens = ref [] in
-  let flush_buf () =
-    if Buffer.length buf > 0 then (
-      tokens := Buffer.contents buf :: !tokens;
-      Buffer.clear buf
-    )
-  in
-  String.iter (fun c ->
-    if List.mem c separators then (
-      flush_buf ();
-      tokens := (String.make 1 c) :: !tokens
-    ) else if c = ' ' || c = '\t' || c = '\n' then
-      flush_buf ()
-    else
-      Buffer.add_char buf c
-  ) s;
-  flush_buf ();
-  List.rev !tokens
-*)
-
-
-
-(* parse a complex literal like "1+2i" or "3-4i" or "2i" or "5" *)
 
 
 (* Parse complex number strings like "1+2i", "3-4i", "2" *)
@@ -931,6 +1077,93 @@ let parse_matrix (s : string) : C.mat =
     failwith "Matrix must be square and nonempty";
   C.of_arrays arr
       
+(* helper: extract content inside first [...] and the rest after the bracket *)
+let extract_bracket_content s =
+  try
+    let l = String.index s '[' in
+    let r = String.index_from s l ']' in
+    let inside = String.sub s (l+1) (r - l - 1) in
+    let rest = String.sub s (r+1) (String.length s - (r+1)) in
+    (inside, rest)
+  with _ -> failwith ("extract_bracket_content failed on: " ^ s)
+
+(* parse a gate content string into a list of target names
+   Accepts "x1" -> ["x1"], "x1,x3" -> ["x1";"x3"], "x1x3" -> ["x1";"x3"] *)
+let parse_gate_targets content =
+  let content = String.trim content in
+  if content = "" then [] else
+  (* try comma split first *)
+  let parts = Str.split (Str.regexp "[,]") content |> List.map String.trim |> List.filter (fun x -> x <> "") in
+  if List.length parts > 1 then parts
+  else
+    (* no commas -> try split_alpha_num to find tokens like x1 x2 *)
+    let tokens = split_alpha_num content in
+    if tokens = [] then [content] else tokens
+    
+(* ----------Parser for boolean expressions ----------------*)
+let rec strip_parens s =
+  let s = String.trim s in
+  if String.length s >= 2 && s.[0] = '(' && s.[String.length s - 1] = ')' then
+    strip_parens (String.sub s 1 (String.length s - 2))
+  else s
+  
+let rec parse_bexp (s : string) : bexp =
+  let s = strip_parens s |> String.trim in
+
+  (* constants *)
+  if s = "true" then BConst true
+  else if s = "false" then BConst false
+
+  (* NOT *)
+  else if String.length s >= 3 && String.sub s 0 3 = "NOT" then
+    let rest = String.sub s 3 (String.length s - 3) in
+    Not (parse_bexp rest)
+
+  (* AND *)
+  else if Str.string_match (Str.regexp ".* AND .*") s 0 then
+    let parts = Str.split (Str.regexp " AND ") s in
+    (match parts with
+     | [l; r] -> And (parse_bexp l, parse_bexp r)
+     | _ -> failwith ("Malformed AND expression: " ^ s))
+
+  (* OR *)
+  else if Str.string_match (Str.regexp ".* OR .*") s 0 then
+    let parts = Str.split (Str.regexp " OR ") s in
+    (match parts with
+     | [l; r] -> Or (parse_bexp l, parse_bexp r)
+     | _ -> failwith ("Malformed OR expression: " ^ s))
+
+  (* variable *)
+  else
+    BVar s
+    
+(*helper to split then/else: *)
+let split_if s =
+  try
+    let s = String.trim s in
+    if String.sub s 0 2 <> "If" then raise Not_found;
+
+    let after_if = String.sub s 2 (String.length s - 2) |> String.trim in
+
+    let then_idx = Str.search_forward (Str.regexp " then ") after_if 0 in
+    let else_idx = Str.search_forward (Str.regexp " else ") after_if then_idx in
+
+    let cond =
+      String.sub after_if 0 then_idx |> String.trim
+    in
+    let then_part =
+      String.sub after_if (then_idx + 6) (else_idx - (then_idx + 6))
+      |> String.trim
+    in
+    let else_part =
+      String.sub after_if (else_idx + 6)
+        (String.length after_if - (else_idx + 6))
+      |> String.trim
+    in
+    (cond, then_part, else_part)
+  with _ ->
+    failwith ("Malformed If expression: " ^ s)
+    
 (* ---------------- Parser for input format ---------------- *)
 
 (* parse a complex matrix block that may span multiple lines.
@@ -952,61 +1185,229 @@ let extract_matrix_block (s : string) : (string * string) =
   with _ -> failwith ("Cannot extract matrix block from: " ^ s)
 
 (* parse a process string like "a<b, <matrix text> >.CONT" or gates or parallel *)
+
+
+(* Updated parse_proc *)
 let rec parse_proc (s : string) : proc =
   let s = String.trim s in
   if s = "0" then Nil
+  else if String.length s >= 2 && String.sub s 0 2 = "If" then
+     let (cond_str, then_str, else_str) = split_if s in
+     let cond = parse_bexp cond_str in
+     let p_then = parse_proc then_str in
+     let p_else = parse_proc else_str in
+     If (cond, p_then, p_else)
   else if String.contains s '|' then
-    let parts = String.split_on_char '|' s |> List.map String.trim in
-    (match parts with
-     | [p1; p2] -> Par(parse_proc p1, parse_proc p2)
-     | _ -> failwith "Only binary | supported in parser")
-  else if String.length s >= 3 && String.sub s 0 2 = "X[" then
-    let inside = String.sub s 2 (String.length s - 3) in X (String.trim inside)
-  else if String.length s >= 3 && String.sub s 0 2 = "Y[" then
-    let inside = String.sub s 2 (String.length s - 3) in Y (String.trim inside)
-  else if String.length s >= 3 && String.sub s 0 2 = "Z[" then
-    let inside = String.sub s 2 (String.length s - 3) in Z (String.trim inside)
-  else if String.length s >= 3 && String.sub s 0 2 = "H[" then
-    let inside = String.sub s 2 (String.length s - 3) in H (String.trim inside)
+  let parts =
+    String.split_on_char '|' s
+    |> List.map String.trim
+    |> List.filter (fun x -> x <> "")
+  in
+  parse_parallel parts
+  
   else
-    (* assume form: chan<payload, matrix> . continuation *)
+    (* gate forms *)
     try
-      let lt = String.index s '<' in
-      let chan = String.sub s 0 lt |> String.trim in
-      (* payload is upto first comma after lt *)
-      let comma = String.index_from s lt ',' in
-      let payload = String.sub s (lt+1) (comma - lt - 1) |> String.trim in
-      (* extract matrix text and remainder (starting with '>' ) *)
-      let (mat_text, after_gt) = extract_matrix_block s in
-      (* after_gt begins with ".CONT..." likely *)
-      let after_gt = String.trim after_gt in
-      (* expect a dot before continuation *)
-      let cont =
-        if String.length after_gt = 0 then Nil
-        else if after_gt.[0] = '.' then
-          let cont_str = String.sub after_gt 1 (String.length after_gt - 1) |> String.trim in
-          parse_proc cont_str
-        else failwith ("Expected '.' after matrix block, got: " ^ after_gt)
-      in
-      let mat = parse_matrix mat_text in
-      Out(chan, payload, mat, cont)
-    with e -> failwith ("parse_proc error on '" ^ s ^ "': " ^ Printexc.to_string e)
+      (* X[...] *)
+      if String.length s >= 2 && String.sub s 0 2 = "X[" then
+        let (inside, rest) = extract_bracket_content s in
+        let targets = parse_gate_targets inside in
+        if List.length targets <> 1 then failwith "X expects single target"
+        else
+          let cont =
+            if String.trim rest = "" then Nil
+            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else failwith "expected . after gate"
+          in X (List.hd targets)
+      else if String.length s >= 2 && String.sub s 0 2 = "Y[" then
+        let (inside, rest) = extract_bracket_content s in
+        let targets = parse_gate_targets inside in
+        if List.length targets <> 1 then failwith "Y expects single target"
+        else
+          let cont =
+            if String.trim rest = "" then Nil
+            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else failwith "expected . after gate"
+          in Y (List.hd targets)
+      else if String.length s >= 2 && String.sub s 0 2 = "Z[" then
+        let (inside, rest) = extract_bracket_content s in
+        let targets = parse_gate_targets inside in
+        if List.length targets <> 1 then failwith "Z expects single target"
+        else
+          let cont =
+            if String.trim rest = "" then Nil
+            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else failwith "expected . after gate"
+          in Z (List.hd targets)
+      else if String.length s >= 2 && String.sub s 0 2 = "H[" then
+        let (inside, rest) = extract_bracket_content s in
+        let targets = parse_gate_targets inside in
+        if List.length targets <> 1 then failwith "H expects single target"
+        else
+          let cont =
+            if String.trim rest = "" then Nil
+            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else failwith "expected . after gate"
+          in H (List.hd targets)
+
+      (* CNOT[...] *)
+      else if String.length s >= 5 && String.sub s 0 5 = "CNOT[" then
+        let (inside, rest) = extract_bracket_content s in
+        let targets = parse_gate_targets inside in
+        (* require exactly two names *)
+        let (ctrl, tgt) =
+          match targets with
+          | [a; b] -> (a, b)
+          | _ ->
+              failwith ("CNOT expects two targets (control,target), parsed: " ^ (String.concat "," targets))
+        in
+        let cont =
+          if String.trim rest = "" then Nil
+          else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+          else failwith "expected . after gate"
+        in
+        CNOT (ctrl ^ "," ^ tgt)  (* you may choose to store pair instead; keep as string for compatibility *)
+
+      (* SWAP[...] *)
+      else if String.length s >= 5 && String.sub s 0 5 = "SWAP[" then
+        let (inside, rest) = extract_bracket_content s in
+        let targets = parse_gate_targets inside in
+        let (a, b) =
+          match targets with
+          | [x; y] -> (x, y)
+          | _ -> failwith ("SWAP expects two targets, parsed: " ^ (String.concat "," targets))
+        in
+        let cont =
+          if String.trim rest = "" then Nil
+          else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+          else failwith "expected . after gate"
+        in
+        SWAP (a ^ "," ^ b)
+      (* In: a(x).P *)
+      else if String.contains s '(' then
+        try
+          let lpar = String.index s '(' in
+          let rpar = String.index_from s lpar ')' in
+          let chan = String.sub s 0 lpar |> String.trim in
+          let var =
+            String.sub s (lpar + 1) (rpar - lpar - 1)
+            |> String.trim
+          in
+          let rest =
+            String.sub s (rpar + 1) (String.length s - rpar - 1)
+            |> String.trim
+          in
+          let cont =
+            if rest = "" then Nil
+            else if rest.[0] = '.' then
+               parse_proc (String.sub rest 1 (String.length rest - 1))
+            else
+               failwith "Expected . after input"
+          in
+            In (chan, var, cont)
+          with Not_found ->
+            raise Not_found
 
 
+      else
+        (* fallback to Out parsing *)
+        raise Not_found
+    with
+    | Not_found ->
+        (* assume form: chan<payload, matrix> . continuation *)
+        try
+          let lt = String.index s '<' in
+          let chan = String.sub s 0 lt |> String.trim in
+          let comma = String.index_from s lt ',' in
+          let payload = String.sub s (lt+1) (comma - lt - 1) |> String.trim in
+          let (mat_text, after_gt) = extract_matrix_block s in
+          let after_gt = String.trim after_gt in
+          let cont =
+            if String.length after_gt = 0 then Nil
+            else if after_gt.[0] = '.' then
+              let cont_str = String.sub after_gt 1 (String.length after_gt - 1) |> String.trim in
+              parse_proc cont_str
+            else failwith ("Expected '.' after matrix block, got: " ^ after_gt)
+          in
+          let mat = parse_matrix mat_text in
+          Out(chan, payload, mat, cont)
+        with e -> failwith ("parse_proc error on '" ^ s ^ "': " ^ Printexc.to_string e)
+  and parse_parallel parts =
+  match parts with
+  | [] -> Nil
+  | p :: ps ->
+      List.fold_left
+        (fun acc q -> Par (acc, parse_proc q))
+        (parse_proc p)
+        ps
 (* Entry point for testing *)
+let m = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=1.; im=2.}; Complex.{re=3.; im=(-4.)} |];
+  [| Complex.{re=5.; im=6.}; Complex.{re=7.; im=8.} |]
+|];;
+
+let mat_st_one = Owl.Dense.Matrix.Z.of_arrays [|
+  [| Complex.{re=0.; im=0.}; Complex.{re=0.; im=(0.)} |];
+  [| Complex.{re=0.; im=0.}; Complex.{re=1.; im=0.} |]
+|];;
+
+classical_store := [ ("flag", false) ]
+
+(*Example 1: A simple measurement *)
+let example1 =
+  Par(
+    Out("a1","b",m, Nil),
+    In("a1","x", Nil)
+  )
+
+(* Example 2: Apply X to |1>, then measure *)
+let example2 =
+  Par(
+    Par(Out("a1","b",mat_st_one, Nil), X("a1")),  
+    In("a1","x", Nil)
+  )
+
+(* Example 3: X gate *)
+let example3 =
+  Par(
+    Out("a","b",m, Nil),
+    X("a")
+  )
+
+(*Example 4: H gate*)
+let example4 =
+  Par(
+    Out("a","b",m, Nil),
+    H("a")
+  )
+
+(*Example 5: If*)
+let example5 =
+  Par (
+    If (BVar "flag",
+        Out_classic ("x","1",Nil),
+        Out_classic ("x","0",Nil)),
+    Out_classic ("y","1",Nil)
+  )
+
+
 let demo_input = "a<b, 1+2i 3-4i\n5+6i 7+8i\n>.0 | X[a]"
-let () =
+(*let () =
   Printf.printf "Example1 start: %s\n%!" (string_of_proc example1);
-  run_all_branches ~max_depth:6 example1;
+  run_all_branches example1;
   Printf.printf "\nExample2 start: %s\n%!" (string_of_proc example2);
-  run_all_branches ~max_depth:6 example2;
+  run_all_branches example2;
   Printf.printf "\nExample3 start: %s\n%!" (string_of_proc example3);
-  run_all_branches ~max_depth:6 example3;
+  run_all_branches example3;
   Printf.printf "\nExample4 start: %s\n%!" (string_of_proc example4);
-  run_all_branches ~max_depth:6 example4;
+  run_all_branches example4;
+  Printf.printf "\nExample5 start: %s\n%!" (string_of_proc example5);
+  run_all_branches example5;
+  
   Printf.printf "Now testing the parser: \n";
   Printf.printf "Input: %s\n\n" demo_input;
   let p = parse_proc demo_input in
   Printf.printf "Parsed: %s\n\n" (string_of_proc p);
   Printf.printf "Reduction tree:\n\n";
-  run_all_branches ~max_depth:4 p;
+  run_all_branches p;
+*)

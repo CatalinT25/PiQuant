@@ -1,6 +1,6 @@
 (executable
- (name repl)                ; produces pi_repl.exe
- (modules pi3 repl)             ; compile pi3.ml then repl.ml
+ (name interp)                
+ (modules pi3 interp)             ; compile pi3.ml then interp.ml
  (libraries owl str)               ; use Owl
  (flags (:standard -w -a))
 )
