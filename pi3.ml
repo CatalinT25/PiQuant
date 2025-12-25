@@ -14,7 +14,7 @@ type bool_env = (string * bool) list
 
 (* ---------- Global classical boolean store ---------- *)
 
-let classical_store : (string * bool) list ref = ref []
+let classical_store : bool_env ref = ref []
 
 let rec lookup_bool x env =
   match env with
@@ -64,18 +64,18 @@ let set_bool name value =
 (* Process syntax (AST) *)
 type proc =
   | Nil                        (* 0 *)
-  | Out of name * name * Owl.Dense.Matrix.Z.mat * proc  (* a<b,rho>.P *)
+  | Out of name * name * C.mat * proc  (* a<b,rho>.P *)
   | Out_classic of name * name * proc (*the classical a<b>.P*)
   | In  of name * string * proc (* a(x).P -- binder is the string *)
   | Par of proc * proc         (* P | Q *)
-  | New of string * proc       (* (ν x) P *)
+  | New of string * proc       (* (new x) P *)
   | Rep of proc                (* !P *)
-  | H of string                (* Hadamard gate*)
-  | X of string                (* X gate*)
-  | Y of string                (* Y gate*)
-  | Z of string                (* Z gate*)
-  | CNOT of string             (* CNOT gate*)
-  | SWAP of string             (* SWAP gate*)
+  | H of string * proc         (* Hadamard gate*)
+  | X of string * proc         (* X gate*)
+  | Y of string * proc         (* Y gate*)
+  | Z of string * proc         (* Z gate*)
+  | CNOT of string * proc      (* CNOT gate*)
+  | SWAP of string * proc      (* SWAP gate*)
   | If of bexp * proc * proc                (* if bexp then p else q *)
 
 
@@ -510,21 +510,21 @@ let rec string_of_proc p =
   | Par(p1,p2) ->
       par (string_of_proc p1) (string_of_proc p2)
   | New(x,p') ->
-      "(ν " ^ x ^ ") " ^ string_of_proc p'
+      "(new " ^ x ^ ") " ^ string_of_proc p'
   | Rep p' ->
       "!" ^ string_of_proc p'
-  | H(a) ->
-      "H[" ^ a ^ "]"
-  | X(a) ->
-      "X[" ^ a ^ "]"
-  | Y(a) ->
-      "Y[" ^ a ^ "]"
-  | Z(a) ->
-      "Z[" ^ a ^ "]"
-  | CNOT(a) -> 
-      "CNOT[" ^ a ^ "]"
-  | SWAP(a) ->
-      "SWAP[" ^ a ^ "]"
+  | H(a,p) ->
+      "H[" ^ a ^ "]." ^ string_of_proc p
+  | X(a,p) ->
+      "X[" ^ a ^ "]." ^ string_of_proc p
+  | Y(a,p) ->
+      "Y[" ^ a ^ "]." ^ string_of_proc p
+  | Z(a,p) ->
+      "Z[" ^ a ^ "]." ^ string_of_proc p
+  | CNOT(a,p) -> 
+      "CNOT[" ^ a ^ "]." ^ string_of_proc p
+  | SWAP(a,p) ->
+      "SWAP[" ^ a ^ "]." ^ string_of_proc p
   | Out_classic(a,b,p') ->
        a ^ "<" ^ b ^ ">." ^ string_of_proc p'
   | If (e, p1, p2) ->
@@ -624,7 +624,7 @@ let compact_par ps = List.filter (fun p -> p <> Nil) ps
 
 (* ---------- One-step reduction ---------- *)
 
-(* Try to perform one communication between an Out and an In in a parallel list.
+(* Try to perform one communication between processes in a parallel list.
    Returns Some new_process or None. *)
 let try_comm_in_list ps =
   let n = List.length ps in
@@ -639,7 +639,7 @@ let try_comm_in_list ps =
     aux 0 []
   in
 
-  (* scan pairs (i,j) looking for matching Out/In (either order) *)
+  (* scan pairs (i,j) looking for matching Out/In  *)
   let rec loop_i i =
     if i >= n then None
     else
@@ -650,79 +650,81 @@ let try_comm_in_list ps =
         else
           let pj = List.nth ps j in
           match (pi, pj) with          
-          | (Out(a, b, rho, pout),H(x)) ->
+          | (Out(a, b, rho, _),H(x, pcont)) ->
+              let pos = List.hd (positions_in_s1 a x) in
+              let n = List.length (split_alpha_num a) in
+              let u = hadamard_on_qubit n pos in
+              let rho' = C.(u *@ rho *@ hermitian u) in
+              Some (
+                    rebuild_par
+                      (compact_par
+                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
+                    )
+
+              
+          | (Out(a, b, rho, _),X(x, pcont)) ->
+              let pos = List.hd (positions_in_s1 a x) in
+              let n = List.length (split_alpha_num a) in
+              let u = x_on_qubit n pos in
+              let rho' = C.(u *@ rho *@ hermitian u) in
+              Some (
+                    rebuild_par
+                      (compact_par
+                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
+                    )
+              
+          | (Out(a, b, rho, _),Y(x, pcont)) ->
+              let pos = List.hd (positions_in_s1 a x) in
+              let n = List.length (split_alpha_num a) in
+              let u = y_on_qubit n pos in
+              let rho' = C.(u *@ rho *@ hermitian u) in
+              Some (
+                    rebuild_par
+                      (compact_par
+                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
+                    )
+               
+          | (Out(a, b, rho, _),Z(x, pcont)) ->
+              let pos = List.hd (positions_in_s1 a x) in
+              let n = List.length (split_alpha_num a) in
+              let u = z_on_qubit n pos in
+              let rho' = C.(u *@ rho *@ hermitian u) in
+              Some (
+                    rebuild_par
+                      (compact_par
+                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
+                    )
+               
+          | (Out(a, b, rho, _),SWAP(x,pcont)) ->
               let pos_list = positions_in_s1 a x in
               (match pos_list with
-               | idx :: _ ->
-                   let int_index = idx in
-                   let qubit_list = split_alpha_num a in
-                   let n_qubits = List.length qubit_list in
-                   let u = hadamard_on_qubit n_qubits int_index in
-                   let after_h = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot u rho) (hermitian u), pout)
+               | [i; j] ->
+                 let rho' =
+                   if i < j then swap_qubits rho i j
+                    else swap_qubits rho j i
                    in
-                   let rest = build_rest i j in
-                   let new_list = pout :: after_h :: rest in
-                   Some (rebuild_par new_list)
-               | [] -> loop_j (j+1))
-              
-          | (Out(a, b, rho, pout),X(x)) ->
-              let pos_list = positions_in_s1 a x in
-              (match pos_list with
-               | idx :: _ ->
-                   let int_index = idx in
-                   let qubit_list = split_alpha_num a in
-                   let n_qubits = List.length qubit_list in
-                   let u = x_on_qubit n_qubits int_index in
-                   let after_x = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot u rho) (hermitian u), pout) in
-                   let rest = build_rest i j in
-                   Some (rebuild_par (pout :: after_x :: rest))
-               | [] -> loop_j (j+1))
-              
-          | (Out(a, b, rho, pout),Y(x)) ->
-              let pos_list = positions_in_s1 a x in
-              (match pos_list with
-               | idx :: _ ->
-                   let int_index = idx in
-                   let n_qubits = List.length (split_alpha_num a) in
-                   let u = y_on_qubit n_qubits int_index in
-                   let after_y = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot u rho) (hermitian u), pout) in
-                   let rest = build_rest i j in
-                   Some (rebuild_par (pout :: after_y :: rest))
-               | [] -> loop_j (j+1))
-               
-          | (Out(a, b, rho, pout),Z(x)) ->
-              let pos_list = positions_in_s1 a x in
-              (match pos_list with
-               | idx :: _ ->
-                   let int_index = idx in
-                   let n_qubits = List.length (split_alpha_num a) in
-                   let u = z_on_qubit n_qubits int_index in
-                   let after_z = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot u rho) (hermitian u), pout) in
-                   let rest = build_rest i j in
-                   Some (rebuild_par (pout :: after_z :: rest))
-               | [] -> loop_j (j+1))
-               
-          | (Out(a, b, rho, pout),SWAP(x)) ->
-              let pos_list = positions_in_s1 a x in
+                 Some (
+                  rebuild_par
+                    (compact_par
+                      (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
+                     )
+               | _ ->
+                   failwith "SWAP expects exactly two qubits")
+          
+
+          | (Out(a, b, rho, _),CNOT(x,pcont)) ->
+             let pos_list = positions_in_s1 a x in
               (match first_two_indices pos_list with
                | Some (i1, i2) ->
                    let n_qubits = List.length (split_alpha_num a) in
-                   let u = swap_qubits rho i1 i2 in
-                   let after_swap = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot u rho) (hermitian u), pout) in
-                   let rest = build_rest i j in
-                   Some (rebuild_par (pout :: after_swap :: rest))
+                   let rho' = cnot_at_qubits rho i1 i2 in
+                   Some (
+                    rebuild_par
+                      (compact_par
+                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
+                    )
                | None -> loop_j (j+1))
-
-          | (Out(a, b, rho, pout),CNOT(x)) ->
-              let pos_list = positions_in_s1 a x in
-              (match first_two_indices pos_list with
-               | Some (c_idx, t_idx) ->
-                   let n_qubits = List.length (split_alpha_num a) in
-                   let u = cnot_at_qubits rho c_idx t_idx in
-                   let after_cnot = Out(a, b, Owl.Dense.Matrix.Z.dot (Owl.Dense.Matrix.Z.dot u rho) (hermitian u), pout) in
-                   let rest = build_rest i j in
-                   Some (rebuild_par (pout :: after_cnot :: rest))
-               | None -> loop_j (j+1))
+               
           | (Rep (Out_classic (a, v, pout)), In (a2, x, pin))
               when a = a2 ->
                  let rest = build_rest i j in
@@ -915,7 +917,7 @@ let rec step_choices (p : proc) : (proc * float) list =
   | Y(_) -> []
   | Z(_) -> []
   | CNOT(_) -> []
-  | SWAP(_) -> []
+  | SWAP(_) -> [] 
 
   | If (cond, p_then, p_else) ->
       (match eval_bexp cond with
@@ -1208,81 +1210,85 @@ let rec parse_proc (s : string) : proc =
   else
     (* gate forms *)
     try
-      (* X[...] *)
+      (* X[...]/Y[...]/Z/H *)
       if String.length s >= 2 && String.sub s 0 2 = "X[" then
         let (inside, rest) = extract_bracket_content s in
-        let targets = parse_gate_targets inside in
-        if List.length targets <> 1 then failwith "X expects single target"
-        else
-          let cont =
-            if String.trim rest = "" then Nil
-            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
-            else failwith "expected . after gate"
-          in X (List.hd targets)
+        let cont =
+          if String.trim rest = "" then Nil
+          else if rest.[0] = '.' then
+            parse_proc (String.sub rest 1 (String.length rest - 1))
+          else failwith "expected . after gate"
+          in X (inside,cont)
       else if String.length s >= 2 && String.sub s 0 2 = "Y[" then
-        let (inside, rest) = extract_bracket_content s in
-        let targets = parse_gate_targets inside in
-        if List.length targets <> 1 then failwith "Y expects single target"
-        else
+          let (inside, rest) = extract_bracket_content s in
           let cont =
             if String.trim rest = "" then Nil
-            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else if rest.[0] = '.' then
+              parse_proc (String.sub rest 1 (String.length rest - 1))
             else failwith "expected . after gate"
-          in Y (List.hd targets)
+          in Y (inside, cont)
       else if String.length s >= 2 && String.sub s 0 2 = "Z[" then
-        let (inside, rest) = extract_bracket_content s in
-        let targets = parse_gate_targets inside in
-        if List.length targets <> 1 then failwith "Z expects single target"
-        else
+          let (inside, rest) = extract_bracket_content s in
           let cont =
             if String.trim rest = "" then Nil
-            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else if rest.[0] = '.' then
+              parse_proc (String.sub rest 1 (String.length rest - 1))
             else failwith "expected . after gate"
-          in Z (List.hd targets)
+          in Z (inside, cont)
       else if String.length s >= 2 && String.sub s 0 2 = "H[" then
-        let (inside, rest) = extract_bracket_content s in
-        let targets = parse_gate_targets inside in
-        if List.length targets <> 1 then failwith "H expects single target"
-        else
+          let (inside, rest) = extract_bracket_content s in
           let cont =
             if String.trim rest = "" then Nil
-            else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
+            else if rest.[0] = '.' then
+              parse_proc (String.sub rest 1 (String.length rest - 1))
             else failwith "expected . after gate"
-          in H (List.hd targets)
+          in H (inside, cont)
 
       (* CNOT[...] *)
       else if String.length s >= 5 && String.sub s 0 5 = "CNOT[" then
         let (inside, rest) = extract_bracket_content s in
         let targets = parse_gate_targets inside in
-        (* require exactly two names *)
-        let (ctrl, tgt) =
+        let targets_str =
           match targets with
-          | [a; b] -> (a, b)
+          | [q1; q2] -> q1  ^ q2
           | _ ->
-              failwith ("CNOT expects two targets (control,target), parsed: " ^ (String.concat "," targets))
+              failwith
+                ("CNOT expects exactly two qubits, got: "
+                 ^ String.concat "," targets)
         in
         let cont =
-          if String.trim rest = "" then Nil
-          else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
-          else failwith "expected . after gate"
+          let rest = String.trim rest in
+          if rest = "" then Nil
+          else if rest.[0] = '.' then
+            parse_proc (String.sub rest 1 (String.length rest - 1))
+          else
+            failwith "Expected '.' after CNOT[...]"
         in
-        CNOT (ctrl ^ "," ^ tgt)  (* you may choose to store pair instead; keep as string for compatibility *)
+        CNOT (targets_str, cont)
 
+      
       (* SWAP[...] *)
       else if String.length s >= 5 && String.sub s 0 5 = "SWAP[" then
         let (inside, rest) = extract_bracket_content s in
         let targets = parse_gate_targets inside in
-        let (a, b) =
+        let targets_str =
           match targets with
-          | [x; y] -> (x, y)
-          | _ -> failwith ("SWAP expects two targets, parsed: " ^ (String.concat "," targets))
+          | [q1; q2] -> q1 ^ q2
+          | _ ->
+              failwith
+                ("SWAP expects exactly two qubits, got: "
+                 ^ String.concat "," targets)
         in
         let cont =
-          if String.trim rest = "" then Nil
-          else if rest.[0] = '.' then parse_proc (String.trim (String.sub rest 1 (String.length rest -1)))
-          else failwith "expected . after gate"
+          let rest = String.trim rest in
+          if rest = "" then Nil
+          else if rest.[0] = '.' then
+            parse_proc (String.sub rest 1 (String.length rest - 1))
+          else
+            failwith "Expected '.' after SWAP[...]"
         in
-        SWAP (a ^ "," ^ b)
+        SWAP (targets_str, cont)
+      
       (* In: a(x).P *)
       else if String.contains s '(' then
         try
@@ -1340,6 +1346,8 @@ let rec parse_proc (s : string) : proc =
         (fun acc q -> Par (acc, parse_proc q))
         (parse_proc p)
         ps
+        
+        
 (* Entry point for testing *)
 let m = Owl.Dense.Matrix.Z.of_arrays [|
   [| Complex.{re=0.5; im=0.}; Complex.{re=0.5; im=(0.)} |];
@@ -1363,7 +1371,7 @@ let example1 =
 (* Example 2: Apply X to |1>, then measure *)
 let example2 =
   Par(
-    Par(Out("a1","b",mat_st_one, Nil), X("a1")),  
+    Par(Out("a1","b",mat_st_one, Nil), X("a1",Nil)),  
     In("a1","x", Nil)
   )
 
@@ -1371,14 +1379,14 @@ let example2 =
 let example3 =
   Par(
     Out("a","b",m, Nil),
-    X("a")
+    X("a", Nil)
   )
 
 (*Example 4: H gate*)
 let example4 =
   Par(
     Out("a","b",m, Nil),
-    H("a")
+    H("a", Nil)
   )
 
 (*Example 5: If*)
