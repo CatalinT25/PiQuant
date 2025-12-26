@@ -622,10 +622,211 @@ let rec rebuild_par = function
 (* Remove nils in a parallel list *)
 let compact_par ps = List.filter (fun p -> p <> Nil) ps
 
+(* Helpers for x1<>|gate1.gate2..|x2<>|gate3.gate4... *)
+
+let indices_for_two_qubit_gate chan qs =
+  let pos_list = positions_in_s1 chan qs in
+  first_two_indices pos_list
+
+(*let rec apply_local_gates chan rho p =
+  match p with
+  | H (x, p') when positions_in_s1 chan x <> [] ->
+      let pos = List.hd (positions_in_s1 chan x) in
+      let n = List.length (split_alpha_num chan) in
+      let u = hadamard_on_qubit n pos in
+      let rho' = C.(u *@ rho *@ hermitian u) in
+      apply_local_gates chan rho' p'
+
+  | X (x, p') when positions_in_s1 chan x <> [] ->
+      let pos = List.hd (positions_in_s1 chan x) in
+      let n = List.length (split_alpha_num chan) in
+      let u = x_on_qubit n pos in
+      let rho' = C.(u *@ rho *@ hermitian u) in
+      apply_local_gates chan rho' p'
+
+  | Y (x, p') when positions_in_s1 chan x <> [] ->
+      let pos = List.hd (positions_in_s1 chan x) in
+      let n = List.length (split_alpha_num chan) in
+      let u = y_on_qubit n pos in
+      let rho' = C.(u *@ rho *@ hermitian u) in
+      apply_local_gates chan rho' p'
+
+  | Z (x, p') when positions_in_s1 chan x <> [] ->
+      let pos = List.hd (positions_in_s1 chan x) in
+      let n = List.length (split_alpha_num chan) in
+      let u = z_on_qubit n pos in
+      let rho' = C.(u *@ rho *@ hermitian u) in
+      apply_local_gates chan rho' p'
+      
+   | CNOT (qs, p') ->
+      begin match indices_for_two_qubit_gate chan qs with
+      | Some (i, j) ->
+          let n = num_qubits_of_rho rho in
+          let u = build_two_qubit_embed n i cnot_mat in
+          apply_local_gates chan (apply_unitary_to_rho u rho) p'
+      | None ->
+          (rho, p)   (* cannot apply yet *)
+      end
+
+  | SWAP (qs, p') ->
+      begin match indices_for_two_qubit_gate chan qs with
+      | Some (i, j) ->
+          let rho' = swap_qubits rho i j in
+          apply_local_gates chan rho' p'
+      | None ->
+          (rho, p)
+      end
+
+  | _ -> (rho, p)
+*)
+
+let merge_outs
+    (a1, x1, rho1)
+    (a2, x2, rho2)
+    cont =
+  let a = a1 ^ a2 in
+  let x = x1 ^ "," ^ x2 in
+  let rho = tensor_c rho1 rho2 in
+  Out (a, x, rho, cont)
+
+
+let gate_targets_channel chan = function
+  | H (x, _) | X (x, _) | Y (x, _) | Z (x, _)
+  | CNOT (x, _) | SWAP (x, _) ->
+      positions_in_s1 chan x <> []
+  | _ -> false
+
+let has_pending_local_gate chan ps =
+  List.exists (gate_targets_channel chan) ps
+
+
+
 (* ---------- One-step reduction ---------- *)
 
+let try_comm_in_list ps =
+  let n = List.length ps in
+
+  let build_rest skip1 skip2 =
+    let rec aux k acc =
+      if k >= n then List.rev acc
+      else if k = skip1 || k = skip2 then aux (k+1) acc
+      else aux (k+1) (List.nth ps k :: acc)
+    in
+    aux 0 []
+  in
+
+  (* ---------- Phase 1: apply local gates ---------- *)
+
+  let rec try_local_gates i =
+    if i >= n then None
+    else
+      let pi = List.nth ps i in
+      let rec try_with_out j =
+        if j >= n then try_local_gates (i+1)
+        else if i = j then try_with_out (j+1)
+        else
+          let pj = List.nth ps j in
+          match (pi, pj) with
+          | (Out (a,b,rho,_), gate)
+            when gate_targets_channel a gate ->
+              begin match gate with
+              | H (x, pcont) ->
+                  let pos = List.hd (positions_in_s1 a x) in
+                  let n = List.length (split_alpha_num a) in
+                  let u = hadamard_on_qubit n pos in
+                  let rho' = C.(u *@ rho *@ hermitian u) in
+                  Some (rebuild_par
+                    (compact_par
+                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+
+              | X (x, pcont) ->
+                  let pos = List.hd (positions_in_s1 a x) in
+                  let n = List.length (split_alpha_num a) in
+                  let u = x_on_qubit n pos in
+                  let rho' = C.(u *@ rho *@ hermitian u) in
+                  Some (rebuild_par
+                    (compact_par
+                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+
+              | Y (x, pcont) ->
+                  let pos = List.hd (positions_in_s1 a x) in
+                  let n = List.length (split_alpha_num a) in
+                  let u = y_on_qubit n pos in
+                  let rho' = C.(u *@ rho *@ hermitian u) in
+                  Some (rebuild_par
+                    (compact_par
+                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+
+              | Z (x, pcont) ->
+                  let pos = List.hd (positions_in_s1 a x) in
+                  let n = List.length (split_alpha_num a) in
+                  let u = z_on_qubit n pos in
+                  let rho' = C.(u *@ rho *@ hermitian u) in
+                  Some (rebuild_par
+                    (compact_par
+                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+
+              | CNOT (qs, pcont) ->
+                  begin match indices_for_two_qubit_gate a qs with
+                  | Some (i1, i2) ->
+                      let rho' = cnot_at_qubits rho i1 i2 in
+                      Some (rebuild_par
+                        (compact_par
+                          (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                  | None -> try_with_out (j+1)
+                  end
+
+              | SWAP (qs, pcont) ->
+                  begin match indices_for_two_qubit_gate a qs with
+                  | Some (i1, i2) ->
+                      let rho' = swap_qubits rho i1 i2 in
+                      Some (rebuild_par
+                        (compact_par
+                          (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                  | None -> try_with_out (j+1)
+                  end
+
+              | _ -> try_with_out (j+1)
+              end
+          | _ -> try_with_out (j+1)
+      in
+      try_with_out 0
+  in
+
+  match try_local_gates 0 with
+  | Some p -> Some p
+  | None ->
+
+  (* ---------- Phase 2: merge Outs ONLY if safe ---------- *)
+
+  let rec try_merge i =
+    if i >= n then None
+    else
+      let pi = List.nth ps i in
+      let rec try_j j =
+        if j >= n then try_merge (i+1)
+        else if i = j then try_j (j+1)
+        else
+          let pj = List.nth ps j in
+          match (pi, pj) with
+          | (Out (a1,x1,rho1,Nil), Out (a2,x2,rho2,Nil))
+            when not (has_pending_local_gate a1 ps
+                   || has_pending_local_gate a2 ps) ->
+              let merged =
+                merge_outs (a1,x1,rho1) (a2,x2,rho2) Nil
+              in
+              Some (rebuild_par
+                (compact_par (merged :: build_rest i j)))
+
+          | _ -> try_j (j+1)
+      in
+      try_j 0
+  in
+  try_merge 0
+
+
 (* Try to perform one communication between processes in a parallel list.
-   Returns Some new_process or None. *)
+   Returns Some new_process or None. 
 let try_comm_in_list ps =
   let n = List.length ps in
 
@@ -649,7 +850,32 @@ let try_comm_in_list ps =
         else if j = i then loop_j (j+1)
         else
           let pj = List.nth ps j in
-          match (pi, pj) with          
+          match (pi, pj) with    
+          | (Out (a1, x1, rho1, Nil), Out (a2, x2, rho2, p2)) ->
+              let rho1', p1' = apply_local_gates a1 rho1 Nil in
+              let rho2', p2' = apply_local_gates a2 rho2 p2 in
+              Some
+               (rebuild_par
+                 (compact_par
+                   (merge_outs
+                     (a1, x1, rho1')
+                     (a2, x2, rho2')
+                      p2'
+                      :: build_rest i j)))
+                      
+          | (Out (a1, x1, rho1, p1), Out (a2, x2, rho2, Nil)) ->
+              let rho1', p1' = apply_local_gates a1 rho1 p1 in
+              let rho2', p2' = apply_local_gates a2 rho2 Nil in
+              Some
+               (rebuild_par
+                 (compact_par
+                   (merge_outs
+                     (a1, x1, rho1')
+                     (a2, x2, rho2')
+                       p1'
+                       :: build_rest i j)))
+
+      
           | (Out(a, b, rho, _),H(x, pcont)) ->
               let pos = List.hd (positions_in_s1 a x) in
               let n = List.length (split_alpha_num a) in
@@ -707,9 +933,8 @@ let try_comm_in_list ps =
                   rebuild_par
                     (compact_par
                       (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                     )
-               | _ ->
-                   failwith "SWAP expects exactly two qubits")
+                     ) )
+               
           
 
           | (Out(a, b, rho, _),CNOT(x,pcont)) ->
@@ -722,8 +947,8 @@ let try_comm_in_list ps =
                     rebuild_par
                       (compact_par
                         (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                    )
-               | None -> loop_j (j+1))
+                    ) )
+               
                
           | (Rep (Out_classic (a, v, pout)), In (a2, x, pin))
               when a = a2 ->
@@ -747,6 +972,8 @@ let try_comm_in_list ps =
       loop_j 0
   in
   loop_i 0
+*)
+
 
 (* --- try_comm_split_in_list: Out-In split producing weighted successors --- *)
 (* Returns Some [(p0, prob0); (p1, prob1)] when a matching Out(a,b,rho, pout) & In(a,x,Pin)
