@@ -127,7 +127,7 @@ let () =
   try
     while true do
       try
-        let s = read_complete_input "pi> " in
+        let s = read_complete_input "PiQuant> " in
         let s_trim = String.trim s in
         if s_trim = "" then ()
         else if handle_command s_trim then ()

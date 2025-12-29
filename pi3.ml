@@ -287,21 +287,32 @@ let swap_qubits (rho : C.mat) (i : int) (j : int) : C.mat =
   let n = num_qubits_of_rho rho in
   if i < 0 || j >= n then invalid_arg "swap_qubits: qubit index out of range";
 
-  let rho_ref = ref rho in
+  (* adjacent qubits *)
+  if j = i + 1 then
+    let u = build_two_qubit_embed n i swap_mat in
+    apply_unitary_to_rho u rho
+  else
+    begin
+      let rho_ref = ref rho in
 
-  (* Move qubit j leftwards until it's in position i *)
-  for k = j downto (i + 1) do
-    let u = build_two_qubit_embed n (k - 1) swap_mat in
-    rho_ref := apply_unitary_to_rho u !rho_ref
-  done;
+      (* move j leftwards to i+1 *)
+      for k = j downto (i + 2) do
+        let u = build_two_qubit_embed n (k - 1) swap_mat in
+        rho_ref := apply_unitary_to_rho u !rho_ref
+      done;
 
-  (* Move qubit i (which has now been displaced) rightwards to j's old position *)
-  for k = (i + 1) to j do
-    let u = build_two_qubit_embed n (k - 1) swap_mat in
-    rho_ref := apply_unitary_to_rho u !rho_ref
-  done;
+      (* single swap at (i, i+1) *)
+      let u = build_two_qubit_embed n i swap_mat in
+      rho_ref := apply_unitary_to_rho u !rho_ref;
 
-  !rho_ref
+      (* move displaced qubit rightwards back to j *)
+      for k = (i + 2) to j do
+        let u = build_two_qubit_embed n (k - 1) swap_mat in
+        rho_ref := apply_unitary_to_rho u !rho_ref
+      done;
+
+      !rho_ref
+    end
 (*=============================================*)
 
 (* ----------------------- measurement ----------------------- *)
@@ -628,57 +639,7 @@ let indices_for_two_qubit_gate chan qs =
   let pos_list = positions_in_s1 chan qs in
   first_two_indices pos_list
 
-(*let rec apply_local_gates chan rho p =
-  match p with
-  | H (x, p') when positions_in_s1 chan x <> [] ->
-      let pos = List.hd (positions_in_s1 chan x) in
-      let n = List.length (split_alpha_num chan) in
-      let u = hadamard_on_qubit n pos in
-      let rho' = C.(u *@ rho *@ hermitian u) in
-      apply_local_gates chan rho' p'
 
-  | X (x, p') when positions_in_s1 chan x <> [] ->
-      let pos = List.hd (positions_in_s1 chan x) in
-      let n = List.length (split_alpha_num chan) in
-      let u = x_on_qubit n pos in
-      let rho' = C.(u *@ rho *@ hermitian u) in
-      apply_local_gates chan rho' p'
-
-  | Y (x, p') when positions_in_s1 chan x <> [] ->
-      let pos = List.hd (positions_in_s1 chan x) in
-      let n = List.length (split_alpha_num chan) in
-      let u = y_on_qubit n pos in
-      let rho' = C.(u *@ rho *@ hermitian u) in
-      apply_local_gates chan rho' p'
-
-  | Z (x, p') when positions_in_s1 chan x <> [] ->
-      let pos = List.hd (positions_in_s1 chan x) in
-      let n = List.length (split_alpha_num chan) in
-      let u = z_on_qubit n pos in
-      let rho' = C.(u *@ rho *@ hermitian u) in
-      apply_local_gates chan rho' p'
-      
-   | CNOT (qs, p') ->
-      begin match indices_for_two_qubit_gate chan qs with
-      | Some (i, j) ->
-          let n = num_qubits_of_rho rho in
-          let u = build_two_qubit_embed n i cnot_mat in
-          apply_local_gates chan (apply_unitary_to_rho u rho) p'
-      | None ->
-          (rho, p)   (* cannot apply yet *)
-      end
-
-  | SWAP (qs, p') ->
-      begin match indices_for_two_qubit_gate chan qs with
-      | Some (i, j) ->
-          let rho' = swap_qubits rho i j in
-          apply_local_gates chan rho' p'
-      | None ->
-          (rho, p)
-      end
-
-  | _ -> (rho, p)
-*)
 
 let merge_outs
     (a1, x1, rho1)
@@ -737,7 +698,7 @@ let try_comm_in_list ps =
                   let rho' = C.(u *@ rho *@ hermitian u) in
                   Some (rebuild_par
                     (compact_par
-                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                      (Out(a,b,rho',Nil) :: pcont  :: build_rest i j)))
 
               | X (x, pcont) ->
                   let pos = List.hd (positions_in_s1 a x) in
@@ -746,7 +707,7 @@ let try_comm_in_list ps =
                   let rho' = C.(u *@ rho *@ hermitian u) in
                   Some (rebuild_par
                     (compact_par
-                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                      (Out(a,b,rho',Nil):: pcont :: build_rest i j)))
 
               | Y (x, pcont) ->
                   let pos = List.hd (positions_in_s1 a x) in
@@ -755,7 +716,7 @@ let try_comm_in_list ps =
                   let rho' = C.(u *@ rho *@ hermitian u) in
                   Some (rebuild_par
                     (compact_par
-                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                      (Out(a,b,rho',Nil):: pcont :: build_rest i j)))
 
               | Z (x, pcont) ->
                   let pos = List.hd (positions_in_s1 a x) in
@@ -764,7 +725,7 @@ let try_comm_in_list ps =
                   let rho' = C.(u *@ rho *@ hermitian u) in
                   Some (rebuild_par
                     (compact_par
-                      (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                      (Out(a,b,rho',Nil):: pcont :: build_rest i j)))
 
               | CNOT (qs, pcont) ->
                   begin match indices_for_two_qubit_gate a qs with
@@ -772,7 +733,7 @@ let try_comm_in_list ps =
                       let rho' = cnot_at_qubits rho i1 i2 in
                       Some (rebuild_par
                         (compact_par
-                          (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                          (Out(a,b,rho',Nil):: pcont :: build_rest i j)))
                   | None -> try_with_out (j+1)
                   end
 
@@ -782,7 +743,7 @@ let try_comm_in_list ps =
                       let rho' = swap_qubits rho i1 i2 in
                       Some (rebuild_par
                         (compact_par
-                          (Out(a,b,rho',Nil) :: pcont :: build_rest i j)))
+                          (Out(a,b,rho',Nil):: pcont :: build_rest i j)))
                   | None -> try_with_out (j+1)
                   end
 
@@ -825,154 +786,6 @@ let try_comm_in_list ps =
   try_merge 0
 
 
-(* Try to perform one communication between processes in a parallel list.
-   Returns Some new_process or None. 
-let try_comm_in_list ps =
-  let n = List.length ps in
-
-  (* build the list of remaining processes, skipping indices i and j *)
-  let build_rest skip1 skip2 =
-    let rec aux k acc =
-      if k >= n then List.rev acc
-      else if k = skip1 || k = skip2 then aux (k+1) acc
-      else aux (k+1) (List.nth ps k :: acc)
-    in
-    aux 0 []
-  in
-
-  (* scan pairs (i,j) looking for matching Out/In  *)
-  let rec loop_i i =
-    if i >= n then None
-    else
-      let pi = List.nth ps i in
-      let rec loop_j j =
-        if j >= n then loop_i (i+1)
-        else if j = i then loop_j (j+1)
-        else
-          let pj = List.nth ps j in
-          match (pi, pj) with    
-          | (Out (a1, x1, rho1, Nil), Out (a2, x2, rho2, p2)) ->
-              let rho1', p1' = apply_local_gates a1 rho1 Nil in
-              let rho2', p2' = apply_local_gates a2 rho2 p2 in
-              Some
-               (rebuild_par
-                 (compact_par
-                   (merge_outs
-                     (a1, x1, rho1')
-                     (a2, x2, rho2')
-                      p2'
-                      :: build_rest i j)))
-                      
-          | (Out (a1, x1, rho1, p1), Out (a2, x2, rho2, Nil)) ->
-              let rho1', p1' = apply_local_gates a1 rho1 p1 in
-              let rho2', p2' = apply_local_gates a2 rho2 Nil in
-              Some
-               (rebuild_par
-                 (compact_par
-                   (merge_outs
-                     (a1, x1, rho1')
-                     (a2, x2, rho2')
-                       p1'
-                       :: build_rest i j)))
-
-      
-          | (Out(a, b, rho, _),H(x, pcont)) ->
-              let pos = List.hd (positions_in_s1 a x) in
-              let n = List.length (split_alpha_num a) in
-              let u = hadamard_on_qubit n pos in
-              let rho' = C.(u *@ rho *@ hermitian u) in
-              Some (
-                    rebuild_par
-                      (compact_par
-                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                    )
-
-              
-          | (Out(a, b, rho, _),X(x, pcont)) ->
-              let pos = List.hd (positions_in_s1 a x) in
-              let n = List.length (split_alpha_num a) in
-              let u = x_on_qubit n pos in
-              let rho' = C.(u *@ rho *@ hermitian u) in
-              Some (
-                    rebuild_par
-                      (compact_par
-                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                    )
-              
-          | (Out(a, b, rho, _),Y(x, pcont)) ->
-              let pos = List.hd (positions_in_s1 a x) in
-              let n = List.length (split_alpha_num a) in
-              let u = y_on_qubit n pos in
-              let rho' = C.(u *@ rho *@ hermitian u) in
-              Some (
-                    rebuild_par
-                      (compact_par
-                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                    )
-               
-          | (Out(a, b, rho, _),Z(x, pcont)) ->
-              let pos = List.hd (positions_in_s1 a x) in
-              let n = List.length (split_alpha_num a) in
-              let u = z_on_qubit n pos in
-              let rho' = C.(u *@ rho *@ hermitian u) in
-              Some (
-                    rebuild_par
-                      (compact_par
-                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                    )
-               
-          | (Out(a, b, rho, _),SWAP(x,pcont)) ->
-              let pos_list = positions_in_s1 a x in
-              (match pos_list with
-               | [i; j] ->
-                 let rho' =
-                   if i < j then swap_qubits rho i j
-                    else swap_qubits rho j i
-                   in
-                 Some (
-                  rebuild_par
-                    (compact_par
-                      (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                     ) )
-               
-          
-
-          | (Out(a, b, rho, _),CNOT(x,pcont)) ->
-             let pos_list = positions_in_s1 a x in
-              (match first_two_indices pos_list with
-               | Some (i1, i2) ->
-                   let n_qubits = List.length (split_alpha_num a) in
-                   let rho' = cnot_at_qubits rho i1 i2 in
-                   Some (
-                    rebuild_par
-                      (compact_par
-                        (Out(a,b,rho', Nil) :: pcont :: build_rest i j))
-                    ) )
-               
-               
-          | (Rep (Out_classic (a, v, pout)), In (a2, x, pin))
-              when a = a2 ->
-                 let rest = build_rest i j in
-                 let pin' = subst x v pin in
-                 Some
-                   (rebuild_par
-                      (compact_par
-                         (Rep (Out_classic (a, v, pout)) :: pin' :: rest)))
-          | (In (a2, x, pin), Rep (Out_classic (a, v, pout)))
-             when a = a2 ->
-                 let rest = build_rest i j in
-                 let pin' = subst x v pin in
-                 Some
-                  (rebuild_par
-                     (compact_par
-                        (Rep (Out_classic (a, v, pout)) :: pin' :: rest)))
-          | _ ->
-              loop_j (j+1)
-      in
-      loop_j 0
-  in
-  loop_i 0
-*)
 
 
 (* --- try_comm_split_in_list: Out-In split producing weighted successors --- *)
@@ -1086,53 +899,7 @@ let rec step (p : proc) : proc option =
   | Rep _ ->
       None
 
-(* --- step_choices returns a list of (proc * probability) successors --- *)
-(* For deterministic/unweighted steps we use probability = 1.0 *)
-(*let rec step_choices (p : proc) : (proc * float) list =
-  match p with
-  | Nil -> []
-  | Out(_,_,_,_) -> []
-  | Out_classic(_,_,_) -> []
-  | In(_,_,_) -> []
-  (*| MatProc(_,_,_) -> []     by itself doesn't reduce unless paired *)
-  | H(_) -> []
-  | X(_) -> []
-  | Y(_) -> []
-  | Z(_) -> []
-  | CNOT(_) -> []
-  | SWAP(_) -> []
-  |If (cond, p_then, p_else) ->
-      (* deterministic one-step: evaluate guard and pick branch *)
-      if cond then [ (p_then, 1.0) ] else [ (p_else, 1.0) ]
-  | Par(_,_) ->
-      let parts = flatten_par p |> compact_par in
-      (* 1) special split-communication (returns two weighted alternatives) *)
-      (match try_comm_split_in_list parts with
-       | Some branches -> branches
-       | None ->
-           (* 2) normal single communication or MatProc multiplication *)
-           (match try_comm_in_list parts with
-            | Some p' -> [ (p', 1.0) ]
-            | None ->
-                (* 3) otherwise, collect inner component choices *)
-                let rec collect acc_prefix = function
-                  | [] -> []
-                  | q::qs ->
-                      let inner = step_choices q in
-                      let this_results =
-                        List.map (fun (q', prob) ->
-                          (rebuild_par (compact_par (List.rev_append acc_prefix (q' :: qs))), prob)
-                        ) inner
-                      in
-                      this_results @ (collect (q::acc_prefix) qs)
-                in
-                collect [] parts))
-  | New (x, p') ->
-      List.map (fun (p'', prob) -> (New (x, p''), prob)) (step_choices p')
-  | Rep p' ->
-      (* deterministic unfolding *)
-      [ (Par (p', Rep p'), 1.0) ]
-*)
+
 let rec step_choices (p : proc) : (proc * float) list =
   match p with
   | Nil -> []
@@ -1190,35 +957,7 @@ let rec step_choices (p : proc) : (proc * float) list =
       []
 (* ---------- Multi-step reduction (with limit) ---------- *)
 
-(*let rec multi_step ?(limit=100) p =
-  if limit <= 0 then p
-  else
-    match step p with
-    | None -> p
-    | Some p' -> multi_step ~limit:(limit-1) p'*)
 
-(* ---------- Examples / driver ---------- *)
-
-
-
-(*let run_steps ?(max_steps=10) p =
-  let rec aux n q =
-    if n > max_steps then ()
-    else (
-      Printf.printf "Step %d: %s\n%!" n (string_of_proc q);
-      match step_choices q with
-      | [] ->
-          Printf.printf "No more reductions.\n%!"
-      | choices ->
-          List.iteri (fun i (p', prob) ->
-            Printf.printf "  Choice %d (prob=%.3f): %s\n%!" i prob (string_of_proc p')
-          ) choices;
-          (* For simplicity, just pick the first choice for continuation *)
-          let (next_proc, _) = first_comp choices in
-          aux (n+1) next_proc
-    )
-  in
-  aux 0 p *)
 
 let run_all_branches p =
   let rec explore prob_so_far proc =
@@ -1321,11 +1060,7 @@ let extract_bracket_content s =
 let parse_gate_targets content =
   let content = String.trim content in
   if content = "" then [] else
-  (* try comma split first *)
-  let parts = Str.split (Str.regexp "[,]") content |> List.map String.trim |> List.filter (fun x -> x <> "") in
-  if List.length parts > 1 then parts
-  else
-    (* no commas -> try split_alpha_num to find tokens like x1 x2 *)
+  
     let tokens = split_alpha_num content in
     if tokens = [] then [content] else tokens
     
