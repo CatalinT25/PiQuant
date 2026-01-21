@@ -1071,62 +1071,110 @@ let rec strip_parens s =
     strip_parens (String.sub s 1 (String.length s - 2))
   else s
   
-let rec parse_bexp (s : string) : bexp =
+let split_top_level op s =
+  let len = String.length s in
+  let op_len = String.length op in
+  let depth = ref 0 in
+
+  let rec loop i =
+    if i + op_len > len then
+      None
+    else
+      let c = s.[i] in
+      if c = '(' then (
+        incr depth;
+        loop (i + 1)
+      )
+      else if c = ')' then (
+        decr depth;
+        loop (i + 1)
+      )
+      else if !depth = 0 && String.sub s i op_len = op then
+        let left = String.sub s 0 i |> String.trim in
+        let right =
+          String.sub s (i + op_len) (len - i - op_len)
+          |> String.trim
+        in
+        Some (left, right)
+      else
+        loop (i + 1)
+  in
+  loop 0
+
+  
+  
+let rec parse_bexp s =
   let s = strip_parens s |> String.trim in
 
   (* constants *)
   if s = "true" then BConst true
   else if s = "false" then BConst false
 
-  (* NOT *)
-  else if String.length s >= 3 && String.sub s 0 3 = "NOT" then
-    let rest = String.sub s 3 (String.length s - 3) in
-    Not (parse_bexp rest)
+  (* OR: lowest precedence *)
+  else
+    match split_top_level " OR " s with
+    | Some (l, r) -> Or (parse_bexp l, parse_bexp r)
+    | None ->
 
   (* AND *)
-  else if Str.string_match (Str.regexp ".* AND .*") s 0 then
-    let parts = Str.split (Str.regexp " AND ") s in
-    (match parts with
-     | [l; r] -> And (parse_bexp l, parse_bexp r)
-     | _ -> failwith ("Malformed AND expression: " ^ s))
+    match split_top_level " AND " s with
+    | Some (l, r) -> And (parse_bexp l, parse_bexp r)
+    | None ->
 
-  (* OR *)
-  else if Str.string_match (Str.regexp ".* OR .*") s 0 then
-    let parts = Str.split (Str.regexp " OR ") s in
-    (match parts with
-     | [l; r] -> Or (parse_bexp l, parse_bexp r)
-     | _ -> failwith ("Malformed OR expression: " ^ s))
+  (* NOT *)
+    if String.length s >= 3 && String.sub s 0 3 = "NOT" then
+      Not (parse_bexp (String.sub s 3 (String.length s - 3)))
+    else
+      BVar s
 
-  (* variable *)
-  else
-    BVar s
+
     
 (*helper to split then/else: *)
 let split_if s =
-  try
-    let s = String.trim s in
-    if String.sub s 0 2 <> "If" then raise Not_found;
+  let s = String.trim s in
+  if not (String.length s >= 2 && String.sub s 0 2 = "If") then
+    failwith ("Malformed If expression: " ^ s);
 
-    let after_if = String.sub s 2 (String.length s - 2) |> String.trim in
+  let after_if = String.sub s 2 (String.length s - 2) |> String.trim in
 
-    let then_idx = Str.search_forward (Str.regexp " then ") after_if 0 in
-    let else_idx = Str.search_forward (Str.regexp " else ") after_if then_idx in
+  let len = String.length after_if in
+  let depth = ref 0 in
+  let then_pos = ref None in
+  let else_pos = ref None in
 
-    let cond =
-      String.sub after_if 0 then_idx |> String.trim
-    in
-    let then_part =
-      String.sub after_if (then_idx + 6) (else_idx - (then_idx + 6))
-      |> String.trim
-    in
-    let else_part =
-      String.sub after_if (else_idx + 6)
-        (String.length after_if - (else_idx + 6))
-      |> String.trim
-    in
-    (cond, then_part, else_part)
-  with _ ->
-    failwith ("Malformed If expression: " ^ s)
+  let i = ref 0 in
+  while !i < len do
+    let c = after_if.[!i] in
+    if c = '(' then incr depth
+    else if c = ')' then decr depth
+    else if !depth = 0 then begin
+      if !then_pos = None &&
+         !i + 6 <= len &&
+         String.sub after_if !i 6 = " then "
+      then then_pos := Some !i;
+
+      if !then_pos <> None &&
+         !else_pos = None &&
+         !i + 6 <= len &&
+         String.sub after_if !i 6 = " else "
+      then else_pos := Some !i
+    end;
+    incr i
+  done;
+
+  match !then_pos, !else_pos with
+  | Some t, Some e ->
+      let cond = String.sub after_if 0 t |> String.trim in
+      let then_part =
+        String.sub after_if (t + 6) (e - (t + 6)) |> String.trim
+      in
+      let else_part =
+        String.sub after_if (e + 6) (len - (e + 6)) |> String.trim
+      in
+      (cond, then_part, else_part)
+  | _ ->
+      failwith ("Malformed If expression: " ^ s)
+
     
 (* ---------------- Parser for input format ---------------- *)
 
