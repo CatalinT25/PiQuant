@@ -340,11 +340,18 @@ let partial_trace (rho : C.mat) (trace_qubit : int) : C.mat =
     for b = 0 to dim_out - 1 do
       let sum = ref Complex.zero in
       for traced = 0 to 1 do
+        let bit = n - 1 - trace_qubit in
         let insert_bit x =
+        let lower_mask = (1 lsl bit) - 1 in
+        let lower = x land lower_mask in
+         let upper = x lsr bit in
+        (upper lsl (bit + 1)) lor (traced lsl bit) lor lower
+
+  (*      let insert_bit x =
           let lower_mask = (1 lsl trace_qubit) - 1 in
           let lower = x land lower_mask in
           let upper = x lsr trace_qubit in
-          (upper lsl (trace_qubit + 1)) lor (traced lsl trace_qubit) lor lower
+          (upper lsl (trace_qubit + 1)) lor (traced lsl trace_qubit) lor lower *)
         in
         let ai = insert_bit a in
         let bi = insert_bit b in
