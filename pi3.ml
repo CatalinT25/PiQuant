@@ -77,6 +77,11 @@ type proc =
   | CNOT of string * proc      (* CNOT gate*)
   | SWAP of string * proc      (* SWAP gate*)
   | If of bexp * proc * proc                (* if bexp then p else q *)
+  | Pbit of string * float * int            (* p-bit x[m,t]: name, value m in {-1,1}, time t *)
+  | Inb of string * string * proc           (* braced input x{xr}.P -- like In, uses { } *)
+  | Inp of float array * float array array * string list * proc
+                                            (* Inp[h,j,x1,..,xn].P: bias h, matrix j, p-bit names *)
+  | Halt of int * proc                      (* HALT(k).P: stop after k Inp evaluations *)
 
 
 
@@ -549,6 +554,31 @@ let rec string_of_proc p =
       "if " ^ string_of_bexp e
       ^ " then " ^ string_of_proc p1
       ^ " else " ^ string_of_proc p2
+  | Pbit (x, m, t) ->
+      Printf.sprintf "%s[%g,%d]" x m t
+  | Inb (a, xr, p') ->
+      a ^ "{" ^ xr ^ "}." ^ string_of_proc p'
+  | Inp (h, j, xs, p') ->
+      let h_str =
+        Array.to_list h
+        |> List.map string_of_float
+        |> String.concat ","
+      in
+      let j_str =
+        Array.fold_left
+          (fun acc row ->
+             let row_str =
+               Array.to_list row
+               |> List.map string_of_float
+               |> String.concat ","
+             in
+             if acc = "" then row_str else acc ^ "; " ^ row_str)
+          "" j
+      in
+      "Inp[" ^ h_str ^ "; " ^ j_str ^ "; "
+      ^ String.concat "," xs ^ "]." ^ string_of_proc p'
+  | Halt (k, p') ->
+      "HALT(" ^ string_of_int k ^ ")." ^ string_of_proc p'
 
 (* ---------- Free names ---------- *)
 
@@ -601,6 +631,24 @@ let rec subst (x : string) (n : name) (p : proc) : proc =
       else
         New(y, subst x n p')
   | Rep p' -> Rep (subst x n p')
+  | Pbit (x', m, t) ->
+      Pbit ((if x' = x then n else x'), m, t)
+  | Inb (a, xr, p') ->
+      let a' = if a = x then n else a in
+      (* xr is a binder for p' -- same capture rules as In *)
+      if xr = x then
+        Inb (a', xr, p')
+      else if xr = n then
+        let xr' = fresh xr in
+        let p_renamed = alpha_rename xr xr' p' in
+        Inb (a', xr', subst x n p_renamed)
+      else
+        Inb (a', xr, subst x n p')
+  | Inp (h, j, xs, p') ->
+      let xs' = List.map (fun y -> if y = x then n else y) xs in
+      Inp (h, j, xs', subst x n p')
+  | Halt (k, p') ->
+      Halt (k, subst x n p')
 
 (* ---------- Alpha-renaming: replace binder old_name -> new_name in p ---------- *)
 and alpha_rename (old_name : string) (new_name : string) (p : proc) : proc =
@@ -623,6 +671,19 @@ and alpha_rename (old_name : string) (new_name : string) (p : proc) : proc =
       else
         New(y, alpha_rename old_name new_name p')
   | Rep p' -> Rep (alpha_rename old_name new_name p')
+  | Pbit (x', m, t) ->
+      Pbit ((if x' = old_name then new_name else x'), m, t)
+  | Inb (a, xr, p') ->
+      let a' = if a = old_name then new_name else a in
+      if xr = old_name then
+        Inb (a', new_name, alpha_rename old_name new_name p')
+      else
+        Inb (a', xr, alpha_rename old_name new_name p')
+  | Inp (h, j, xs, p') ->
+      let xs' = List.map (fun y -> if y = old_name then new_name else y) xs in
+      Inp (h, j, xs', alpha_rename old_name new_name p')
+  | Halt (k, p') ->
+      Halt (k, alpha_rename old_name new_name p')
 
 (* ---------- Helpers: flatten / rebuild parallel composition ---------- *)
 
@@ -875,10 +936,173 @@ let try_comm_split_in_list (ps : proc list) : (proc * float) list option =
 
 
 
+(* ================================================================ *)
+(*  p-bit (probabilistic bit) support                               *)
+(*                                                                  *)
+(*  p-bit syntax:   x[m,t]   m in {-1,1}, t integer time            *)
+(*  Measurement 1:  x[m,t] | x(xr).P  ->  !xr<m,t> | P              *)
+(*  Measurement 2:  x[m,t] | x{xr}.P  ->  !xr<m>   | P              *)
+(*  Interaction:    x1[m1,t1]|..|xn[mn,t1]|Inp[h,j,x1,..,xn].P      *)
+(*                    -> x1[m1',t2]|..|xn[mn',t2]|Inp[h,j,..].P     *)
+(*    with m_i' = sgn(tanh(h_i + sum_{l<>i} j_il*m_l) - r),         *)
+(*         r drawn Uniform[-1,1] per p-bit per sweep, t2 = t1 + 1.  *)
+(*  HALT(k).P as continuation: k sweeps happen in one step and the  *)
+(*  Inp/HALT are consumed:  x1[m1k,tk]|..|xn[mnk,tk]|P, tk = t1+k.  *)
+(* ================================================================ *)
+
+(* value of a p-bit as a string for classical broadcasts:
+   1.0 -> "1", -1.0 -> "-1" *)
+let string_of_pbit_value (m : float) : string =
+  if m >= 0. then "1" else "-1"
+
+(* threshold r ~ Uniform[-1,1]  (a float, not an integer) *)
+let sample_pbit_threshold () =
+  Random.float 2.0 -. 1.0
+
+(* seed the RNG once so each interpreter run gets fresh p-bit draws *)
+let () = Random.self_init ()
+
+(* One synchronous sweep:
+   m'_i = sgn(tanh(I_i) - r_i)
+   where  I_i = h_i + sum_{l <> i} j.(i).(l) *. m_l
+   All I_i are computed from the OLD values m_l (synchronous update). *)
+let sweep (ms : float list) (h : float array) (j : float array array) : float list =
+  let ms_arr = Array.of_list ms in
+  let n = Array.length ms_arr in
+  Array.to_list
+    (Array.mapi
+       (fun i _ ->
+          let i_i = ref h.(i) in
+          for l = 0 to n - 1 do
+            if l <> i then i_i := !i_i +. j.(i).(l) *. ms_arr.(l)
+          done;
+          let r = sample_pbit_threshold () in
+          if (Float.tanh !i_i) -. r >= 0. then 1.0 else -1.0)
+       ms_arr)
+
+(* apply k successive sweeps (used by HALT(k)) *)
+let rec sweep_k (k : int) (ms : float list) (h : float array) (j : float array array) : float list =
+  if k <= 0 then ms else sweep_k (k - 1) (sweep ms h j) h j
+
+(* find the p-bit with the given name inside a flattened parallel list *)
+let find_pbit_in_list (ps : proc list) (name : string) : (float * int) option =
+  let rec aux = function
+    | [] -> None
+    | Pbit (x, m, t) :: _ when x = name -> Some (m, t)
+    | _ :: rest -> aux rest
+  in
+  aux ps
+
+(* p-bit interactions among a flattened parallel list.
+   Fires either a p-bit measurement (types 1 and 2) or one Inp sweep.
+   Returns a single deterministic branch [(p', 1.0)] when a step is
+   possible (the randomness of r is sampled inside, so one outcome). *)
+let try_pbit_reduce_list (ps : proc list) : (proc * float) list option =
+  let n = List.length ps in
+
+  let build_rest skip1 skip2 =
+    let rec aux k acc =
+      if k >= n then List.rev acc
+      else if k = skip1 || k = skip2 then aux (k+1) acc
+      else aux (k+1) (List.nth ps k :: acc)
+    in
+    aux 0 []
+  in
+
+  let rec loop_i i =
+    if i >= n then None
+    else
+      let pi = List.nth ps i in
+      match pi with
+
+      (* ---------- p-bit measurement (types 1 and 2) ---------- *)
+      | Pbit (x, m, t) ->
+          let rec loop_j j =
+            if j >= n then loop_i (i+1)
+            else if j = i then loop_j (j+1)
+            else
+              match List.nth ps j with
+              | In (a, xr, pin) when a = x ->
+                  (* x[m,t] | x(xr).P  ->  !xr<m,t> | P *)
+                  let bcast =
+                    Rep (Out_classic (xr, string_of_pbit_value m ^ "," ^ string_of_int t, Nil))
+                  in
+                  let rest = build_rest i j in
+                  Some [ (rebuild_par (compact_par (pin :: bcast :: rest)), 1.0) ]
+              | Inb (a, xr, pin) when a = x ->
+                  (* x[m,t] | x{xr}.P  ->  !xr<m> | P  (no time) *)
+                  let bcast =
+                    Rep (Out_classic (xr, string_of_pbit_value m, Nil))
+                  in
+                  let rest = build_rest i j in
+                  Some [ (rebuild_par (compact_par (pin :: bcast :: rest)), 1.0) ]
+              | _ -> loop_j (j+1)
+          in
+          loop_j 0
+
+      (* ---------- Inp interaction sweep ---------- *)
+      | Inp (h, jmat, names, cont) ->
+          (* gather the current value/time of every named p-bit, in name order *)
+          let rec collect acc = function
+            | [] -> Some (List.rev acc)
+            | nm :: rest ->
+                (match find_pbit_in_list ps nm with
+                 | Some (m, t) -> collect ((m, t) :: acc) rest
+                 | None -> None)
+          in
+          (match collect [] names with
+           | None -> loop_i (i+1)
+           | Some mts ->
+               (* the rule requires all p-bits to be at the same time t1 *)
+               if not (List.for_all (fun (_, t) -> t = snd (List.hd mts)) mts)
+               then loop_i (i+1)
+               else
+                 let t = snd (List.hd mts) in
+                 let ms = List.map fst mts in
+                 let zipped =
+                   match cont with
+                   | Halt (k, _) -> List.combine names (sweep_k k ms h jmat)
+                   | _            -> List.combine names (sweep ms h jmat)
+                 in
+                 let new_t =
+                   match cont with
+                   | Halt (k, _) -> t + k
+                   | _           -> t + 1
+                 in
+                 (* rebuild the list: replace the old named p-bits and
+                    remove/keep the Inp node depending on the continuation *)
+                 let rec rebuild k acc =
+                   if k >= n then List.rev acc
+                   else if k = i then
+                     match cont with
+                     | Halt _ -> rebuild (k+1) acc           (* Inp consumed *)
+                     | _       -> rebuild (k+1) (pi :: acc)  (* Inp kept for next sweep *)
+                   else
+                     match List.nth ps k with
+                     | Pbit (x, _, _) when List.mem_assoc x zipped ->
+                         rebuild (k+1) (Pbit (x, List.assoc x zipped, new_t) :: acc)
+                     | other -> rebuild (k+1) (other :: acc)
+                 in
+                 let rest = rebuild 0 [] in
+                 let result =
+                   match cont with
+                   | Halt (_, p') -> p' :: rest
+                   | _            -> rest
+                 in
+                 Some [ (rebuild_par (compact_par result), 1.0) ])
+
+      | _ -> loop_i (i+1)
+  in
+  loop_i 0
+
 (* one-step reduction: returns Some p' if p -> p' in one step, else None *)
 let rec step (p : proc) : proc option =
   match p with
   | Nil -> None
+  | Pbit _ -> None
+  | Inb _ -> None
+  | Inp _ -> None
+  | Halt _ -> None
   | Out(_,_,_,_) -> None
   | In(_,_,_) -> None
   | Par(_,_) ->
@@ -887,18 +1111,22 @@ let rec step (p : proc) : proc option =
       (match try_comm_in_list parts with
        | Some p' -> Some p'
        | None ->
-           (* otherwise try to reduce inside components (left-to-right) *)
-           let rec reduce_list acc = function
-             | [] -> None
-             | q::qs ->
-                 match step q with
-                 | Some q' ->
-                     (* replace q by q' and rebuild *)
-                     let new_parts = List.rev_append acc (q' :: qs) in
-                     Some (rebuild_par (compact_par new_parts))
-                 | None -> reduce_list (q::acc) qs
-           in
-           reduce_list [] parts)
+           (* next, try p-bit interactions (p-bit measurement or Inp sweep) *)
+           (match try_pbit_reduce_list parts with
+            | Some ((p', _) :: _) -> Some p'
+            | None ->
+                (* otherwise try to reduce inside components (left-to-right) *)
+                let rec reduce_list acc = function
+                  | [] -> None
+                  | q::qs ->
+                      match step q with
+                      | Some q' ->
+                          (* replace q by q' and rebuild *)
+                          let new_parts = List.rev_append acc (q' :: qs) in
+                          Some (rebuild_par (compact_par new_parts))
+                      | None -> reduce_list (q::acc) qs
+                in
+                reduce_list [] parts))
   | New (x, p') ->
       (match step p' with
        | Some p'' -> Some (New (x, p''))
@@ -919,6 +1147,10 @@ let rec step_choices (p : proc) : (proc * float) list =
   | Z(_) -> []
   | CNOT(_) -> []
   | SWAP(_) -> [] 
+  | Pbit _ -> []
+  | Inb _ -> []
+  | Inp _ -> []
+  | Halt _ -> []
 
   | If (cond, p_then, p_else) ->
       (match eval_bexp cond with
@@ -939,7 +1171,12 @@ let rec step_choices (p : proc) : (proc * float) list =
     | Some branches -> branches
     | None ->
 
-    (* 3) interleaving *)
+    (* 3) p-bit interactions (p-bit measurement, Inp sweeps) *)
+    match try_pbit_reduce_list parts with
+    | Some branches -> branches
+    | None ->
+
+    (* 4) interleaving *)
     let rec collect acc = function
       | [] -> []
       | q :: qs ->
@@ -1206,6 +1443,34 @@ let extract_matrix_block (s : string) : (string * string) =
 (* parse a process string like "a<b, <matrix text> >.CONT" or gates or parallel *)
 
 
+(* ---------- p-bit parser helpers ---------- *)
+
+(* split a string on commas and spaces into trimmed non-empty tokens *)
+let split_tokens (s : string) : string list =
+  let s = String.map (function ',' -> ' ' | c -> c) s in
+  String.split_on_char ' ' s
+  |> List.map String.trim
+  |> List.filter (fun x -> x <> "")
+
+(* parse "x[m,t]" into (name, m, t); returns None if s is not a p-bit atom *)
+let parse_pbit (s : string) : (string * float * int) option =
+  try
+    let l = String.index s '[' in
+    let r = String.index_from s l ']' in
+    let name = String.sub s 0 l |> String.trim in
+    if name = "" then None else
+    (* a p-bit atom has nothing after the closing bracket *)
+    let rest = String.sub s (r + 1) (String.length s - (r + 1)) |> String.trim in
+    if rest <> "" then None else
+    let content = String.sub s (l + 1) (r - l - 1) in
+    match String.split_on_char ',' content with
+    | [m_str; t_str] ->
+        let m = float_of_string (String.trim m_str) in
+        let t = int_of_string (String.trim t_str) in
+        Some (name, m, t)
+    | _ -> None
+  with _ -> None
+
 (* Updated parse_proc *)
 let rec parse_proc (s : string) : proc =
   let s = String.trim s in
@@ -1306,35 +1571,52 @@ let rec parse_proc (s : string) : proc =
         in
         SWAP (targets_str, cont)
       
-      (* In: a(x).P *)
-      else if String.contains s '(' then
-        try
-          let lpar = String.index s '(' in
-          let rpar = String.index_from s lpar ')' in
-          let chan = String.sub s 0 lpar |> String.trim in
-          let var =
-            String.sub s (lpar + 1) (rpar - lpar - 1)
-            |> String.trim
-          in
-          let rest =
-            String.sub s (rpar + 1) (String.length s - rpar - 1)
-            |> String.trim
-          in
-          let cont =
-            if rest = "" then Nil
-            else if rest.[0] = '.' then
-               parse_proc (String.sub rest 1 (String.length rest - 1))
-            else
-               failwith "Expected . after input"
-          in
-            In (chan, var, cont)
-          with Not_found ->
-            raise Not_found
+      (* p-bit interaction forms *)
+      else if String.length s >= 4 && String.sub s 0 4 = "Inp[" then
+        parse_inp s
+      else if String.length s >= 5 && String.sub s 0 5 = "HALT[" then
+        parse_halt s
+      else if String.length s >= 5 && String.sub s 0 5 = "HALT(" then
+        parse_halt s
 
+      (* braced input x{xr}.P  (type-2 p-bit measurement) *)
+      else if String.contains s '{' then
+        parse_inb s
 
+      (* p-bit atom x[m,t] ; otherwise the classical input a(x).P *)
       else
-        (* fallback to Out parsing *)
-        raise Not_found
+        begin match parse_pbit s with
+        | Some (pname, m, t) -> Pbit (pname, m, t)
+        | None ->
+            (* In: a(x).P *)
+            if String.contains s '(' then
+              try
+                let lpar = String.index s '(' in
+                let rpar = String.index_from s lpar ')' in
+                let chan = String.sub s 0 lpar |> String.trim in
+                let var =
+                  String.sub s (lpar + 1) (rpar - lpar - 1)
+                  |> String.trim
+                in
+                let rest =
+                  String.sub s (rpar + 1) (String.length s - rpar - 1)
+                  |> String.trim
+                in
+                let cont =
+                  if rest = "" then Nil
+                  else if rest.[0] = '.' then
+                    parse_proc (String.sub rest 1 (String.length rest - 1))
+                  else
+                    failwith "Expected . after input"
+                in
+                In (chan, var, cont)
+              with Not_found ->
+                raise Not_found
+            else
+              (* fallback to Out parsing *)
+              raise Not_found
+        end
+
     with
     | Not_found ->
         (* assume form: chan<payload, matrix> . continuation *)
@@ -1365,6 +1647,108 @@ let rec parse_proc (s : string) : proc =
         ps
         
         
+(* braced input x{xr}.P *)
+  and parse_inb (s : string) : proc =
+    let lb = String.index s '{' in
+    let rb = String.index_from s lb '}' in
+    let chan = String.sub s 0 lb |> String.trim in
+    let var = String.sub s (lb + 1) (rb - lb - 1) |> String.trim in
+    let rest =
+      String.sub s (rb + 1) (String.length s - (rb + 1)) |> String.trim
+    in
+    let cont =
+      if rest = "" then Nil
+      else if rest.[0] = '.' then
+        parse_proc (String.sub rest 1 (String.length rest - 1))
+      else
+        failwith ("Expected '.' after x{xr}.P: " ^ s)
+    in
+    Inb (chan, var, cont)
+
+  (* Inp[h1,..,hn ; j11 j12 ... ; ... ; x1,..,xn].P *)
+  and parse_inp (s : string) : proc =
+    let (inside, rest) = extract_bracket_content s in
+    let parts =
+      String.split_on_char ';' inside
+      |> List.map String.trim
+      |> List.filter (fun x -> x <> "")
+    in
+    if List.length parts < 3 then
+      failwith ("Inp expects h ; j-row(s) ; names, got: " ^ inside);
+    let body = List.rev parts in
+    let names =
+      String.split_on_char ',' (List.hd body)
+      |> List.map String.trim
+      |> List.filter (fun x -> x <> "")
+    in
+    let n = List.length names in
+    if n = 0 then failwith "Inp: no target p-bit names given";
+    let h =
+      Array.of_list
+        (List.map float_of_string (split_tokens (List.hd parts)))
+    in
+    (* the middle segments are the rows of the interaction matrix j *)
+    let j_rows =
+      body
+      |> List.tl
+      |> List.rev
+      |> List.tl
+    in
+    let j =
+      Array.of_list
+        (List.map
+           (fun row ->
+              Array.of_list
+                (List.map float_of_string (split_tokens row)))
+           j_rows)
+    in
+    if Array.length h <> n then
+      failwith
+        (Printf.sprintf "Inp: h must have %d entries, got %d" n (Array.length h));
+    if Array.length j <> n then
+      failwith
+        (Printf.sprintf "Inp: j must be %dx%d, got %d rows" n n (Array.length j));
+    Array.iteri
+      (fun i row ->
+         if Array.length row <> n then
+           failwith
+             (Printf.sprintf "Inp: j row %d must have %d entries, got %d"
+                i n (Array.length row)))
+      j;
+    let cont =
+      let rest = String.trim rest in
+      if rest = "" then Nil
+      else if rest.[0] = '.' then
+        parse_proc (String.sub rest 1 (String.length rest - 1))
+      else
+        failwith ("Expected '.' after Inp[...]: " ^ s)
+    in
+    Inp (h, j, names, cont)
+
+  (* HALT(k).P  (also accepts HALT[k].P) *)
+  and parse_halt (s : string) : proc =
+    let open_ch = if String.contains s '[' then '[' else '(' in
+    let close_ch = if String.contains s '[' then ']' else ')' in
+    let lo = String.index s open_ch in
+    let ro = String.index_from s lo close_ch in
+    let k =
+      try int_of_string (String.sub s (lo + 1) (ro - lo - 1) |> String.trim)
+      with _ -> failwith ("HALT(k): k must be a natural number, got: " ^ s)
+    in
+    if k < 0 then failwith ("HALT(k): k must be a natural number, got: " ^ s);
+    let rest =
+      String.sub s (ro + 1) (String.length s - (ro + 1)) |> String.trim
+    in
+    let cont =
+      if rest = "" then Nil
+      else if rest.[0] = '.' then
+        parse_proc (String.sub rest 1 (String.length rest - 1))
+      else
+        failwith ("Expected '.' after HALT(k): " ^ s)
+    in
+    Halt (k, cont)
+
+
 (* Entry point for testing *)
 let m = Owl.Dense.Matrix.Z.of_arrays [|
   [| Complex.{re=0.5; im=0.}; Complex.{re=0.5; im=(0.)} |];
@@ -1417,6 +1801,34 @@ let example5 =
 
 
 let demo_input = "a<b, 1+2i 3-4i\n5+6i 7+8i\n>.0 | X[a]"
+
+(* ---------- p-bit examples ---------- *)
+
+(* Example 6: type-1 p-bit measurement  x[m,t] | x(xr).P  ->  !xr<m,t> *)
+let example6 =
+  Par (
+    Pbit ("x", 1.0, 3),
+    In  ("x", "xr", Nil)
+  )
+
+(* Example 7: type-2 p-bit measurement  x[m,t] | x{xr}.P  ->  !xr<m> *)
+let example7 =
+  Par (
+    Pbit ("x", -1.0, 5),
+    Inb ("x", "xr", Nil)
+  )
+
+(* Example 8: two coupled p-bits x1,x2 at t=0 with h = [0;0],
+   j = [[0;1];[1;0]] and HALT(3).P so Inp fires exactly 3 times,
+   producing x1[m_1,3] | x2[m_2,3] (times advance 0 -> 3). *)
+let example8 =
+  Par (
+    Par (Pbit ("x1", 1.0, 0), Pbit ("x2", -1.0, 0)),
+    Inp ([|0.;0.|],
+         [| [|0.;1.|]; [|1.;0.|] |],
+         ["x1"; "x2"],
+         Halt (3, Nil))
+  )
 (*let () =
   Printf.printf "Example1 start: %s\n%!" (string_of_proc example1);
   run_all_branches example1;

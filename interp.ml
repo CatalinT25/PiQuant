@@ -60,7 +60,19 @@ let handle_command s =
   | [":example4"] ->
       Printf.printf "Example2 start: %s\n%!" (string_of_proc Pi3.example4);
       Pi3.run_all_branches Pi3.example4;
-      true  
+      true
+  | [":pbit1"] ->
+      Printf.printf "Example6 (type-1 p-bit measurement) start: %s\n%!" (string_of_proc Pi3.example6);
+      Pi3.run_all_branches Pi3.example6;
+      true
+  | [":pbit2"] ->
+      Printf.printf "Example7 (type-2 p-bit measurement) start: %s\n%!" (string_of_proc Pi3.example7);
+      Pi3.run_all_branches Pi3.example7;
+      true
+  | [":pbit3"] ->
+      Printf.printf "Example8 (Inp sweep + HALT) start: %s\n%!" (string_of_proc Pi3.example8);
+      Pi3.run_all_branches Pi3.example8;
+      true
   | _ ->
       false
 (* Read lines until the number of '<' equals number of '>' (handles multiline matrices).
@@ -112,7 +124,7 @@ let () =
       ++++                    Welcome to the PiQuant interpreter!  Paste a process (matrices may span lines).
                 +++++         
      +++++               
-                +++++         Commands: :store | :set <name> <true|false> | :clear | :example1 up to :example4
+                +++++         Commands: :store | :set <name> <true|false> | :clear | :example1 up to :example4 | :pbit1 | :pbit2 | :pbit3
       ++++                    
                   ++++        
        ++++                
