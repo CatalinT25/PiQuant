@@ -192,7 +192,7 @@ let y_on_qubit n j =
   let op = ref (if j = 0 then y_mat else id2) in
   for i = 1 to n - 1 do
     let next =
-      if i = j then h_mat else id2
+      if i = j then y_mat else id2
     in
     op := tensor_c !op next
   done;
@@ -551,8 +551,14 @@ let rec string_of_proc p =
   | Out_classic(a,b,p') ->
        a ^ "<" ^ b ^ ">." ^ string_of_proc p'
   | If (e, p1, p2) ->
+      (* parenthesise an If in the then-branch so the else-matching is visible *)
+      let then_s =
+        match p1 with
+        | If _ -> "(" ^ string_of_proc p1 ^ ")"
+        | _ -> string_of_proc p1
+      in
       "if " ^ string_of_bexp e
-      ^ " then " ^ string_of_proc p1
+      ^ " then " ^ then_s
       ^ " else " ^ string_of_proc p2
   | Pbit (x, m, t) ->
       Printf.sprintf "%s[%g,%d]" x m t
@@ -649,6 +655,20 @@ let rec subst (x : string) (n : name) (p : proc) : proc =
       Inp (h, j, xs', subst x n p')
   | Halt (k, p') ->
       Halt (k, subst x n p')
+  | Out_classic(a, b, p') ->
+      let a' = if a = x then n else a in
+      let b' = if b = x then n else b in
+      Out_classic(a', b', subst x n p')
+  (* Gates bind nothing: substitute in the target (as for channel names)
+     and continue into the continuation. *)
+  | H(q, p')    -> H((if q = x then n else q), subst x n p')
+  | X(q, p')    -> X((if q = x then n else q), subst x n p')
+  | Y(q, p')    -> Y((if q = x then n else q), subst x n p')
+  | Z(q, p')    -> Z((if q = x then n else q), subst x n p')
+  | CNOT(q, p') -> CNOT((if q = x then n else q), subst x n p')
+  | SWAP(q, p') -> SWAP((if q = x then n else q), subst x n p')
+  (* Boolean conditions refer to the classical store, not to pi-names. *)
+  | If(e, p1, p2) -> If(e, subst x n p1, subst x n p2)
 
 (* ---------- Alpha-renaming: replace binder old_name -> new_name in p ---------- *)
 and alpha_rename (old_name : string) (new_name : string) (p : proc) : proc =
@@ -684,6 +704,17 @@ and alpha_rename (old_name : string) (new_name : string) (p : proc) : proc =
       Inp (h, j, xs', alpha_rename old_name new_name p')
   | Halt (k, p') ->
       Halt (k, alpha_rename old_name new_name p')
+  | Out_classic(a, b, p') ->
+      let a' = if a = old_name then new_name else a in
+      let b' = if b = old_name then new_name else b in
+      Out_classic(a', b', alpha_rename old_name new_name p')
+  | H(q, p')    -> H((if q = old_name then new_name else q), alpha_rename old_name new_name p')
+  | X(q, p')    -> X((if q = old_name then new_name else q), alpha_rename old_name new_name p')
+  | Y(q, p')    -> Y((if q = old_name then new_name else q), alpha_rename old_name new_name p')
+  | Z(q, p')    -> Z((if q = old_name then new_name else q), alpha_rename old_name new_name p')
+  | CNOT(q, p') -> CNOT((if q = old_name then new_name else q), alpha_rename old_name new_name p')
+  | SWAP(q, p') -> SWAP((if q = old_name then new_name else q), alpha_rename old_name new_name p')
+  | If(e, p1, p2) -> If(e, alpha_rename old_name new_name p1, alpha_rename old_name new_name p2)
 
 (* ---------- Helpers: flatten / rebuild parallel composition ---------- *)
 
@@ -1308,116 +1339,150 @@ let parse_gate_targets content =
     let tokens = split_alpha_num content in
     if tokens = [] then [content] else tokens
     
-(* ----------Parser for boolean expressions ----------------*)
-let rec strip_parens s =
-  let s = String.trim s in
-  if String.length s >= 2 && s.[0] = '(' && s.[String.length s - 1] = ')' then
-    strip_parens (String.sub s 1 (String.length s - 2))
-  else s
-  
-let split_top_level op s =
-  let len = String.length s in
-  let op_len = String.length op in
-  let depth = ref 0 in
+(* ---------- Lexical helpers for the If / boolean / parallel parsers ---------- *)
 
-  let rec loop i =
-    if i + op_len > len then
-      None
+let is_ident_char c =
+  match c with
+  | 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' -> true
+  | _ -> false
+
+(* true if [kw] occurs at position [i] of [s] as a whole word *)
+let keyword_at s i kw =
+  let n = String.length s and k = String.length kw in
+  i >= 0 && i + k <= n
+  && String.sub s i k = kw
+  && (i = 0 || not (is_ident_char s.[i - 1]))
+  && (i + k = n || not (is_ident_char s.[i + k]))
+
+(* "If" is accepted with either capitalisation, as in the paper ("if") *)
+let if_keyword_at s i = keyword_at s i "If" || keyword_at s i "if"
+
+(* Walk [s] from left to right and call [f i] at every position that lies
+   outside all parentheses and outside every <...> block (payload names and
+   matrices). Stops at the first [Some v] returned by [f]. *)
+let scan_top_level s f =
+  let n = String.length s in
+  let rec go i depth =
+    if i >= n then None
     else
-      let c = s.[i] in
-      if c = '(' then (
-        incr depth;
-        loop (i + 1)
-      )
-      else if c = ')' then (
-        decr depth;
-        loop (i + 1)
-      )
-      else if !depth = 0 && String.sub s i op_len = op then
-        let left = String.sub s 0 i |> String.trim in
-        let right =
-          String.sub s (i + op_len) (len - i - op_len)
-          |> String.trim
-        in
-        Some (left, right)
-      else
-        loop (i + 1)
+      match s.[i] with
+      | '(' | '<' -> go (i + 1) (depth + 1)
+      | ')' | '>' -> go (i + 1) (depth - 1)
+      | _ when depth = 0 ->
+          (match f i with
+           | Some v -> Some v
+           | None -> go (i + 1) depth)
+      | _ -> go (i + 1) depth
   in
-  loop 0
+  go 0 0
 
-  
-  
+(* Remove parentheses that enclose the whole string:
+   "(P)" -> "P", "((P))" -> "P", but "(a) AND (b)" is left unchanged. *)
+let rec strip_outer_parens s =
+  let s = String.trim s in
+  let n = String.length s in
+  if n >= 2 && s.[0] = '(' && s.[n - 1] = ')' then
+    let rec matching i depth =
+      if i >= n then -1
+      else
+        match s.[i] with
+        | '(' -> matching (i + 1) (depth + 1)
+        | ')' -> if depth = 1 then i else matching (i + 1) (depth - 1)
+        | _ -> matching (i + 1) depth
+    in
+    if matching 0 0 = n - 1 then strip_outer_parens (String.sub s 1 (n - 2))
+    else s
+  else s
+
+(* Split [s] around the first top-level occurrence of any keyword in [kws]. *)
+let split_at_keyword kws s =
+  scan_top_level s (fun i ->
+    match List.find_opt (keyword_at s i) kws with
+    | Some kw ->
+        let k = String.length kw in
+        Some (String.sub s 0 i, String.sub s (i + k) (String.length s - i - k))
+    | None -> None)
+
+(* ----------Parser for boolean expressions ----------------*)
+(* Grammar, loosest binding first:  OR,  AND,  NOT,  ( ... ),  true | false | name
+   Keywords may be written in upper or lower case (AND / and, ...). *)
 let rec parse_bexp s =
-  let s = strip_parens s |> String.trim in
-
-  (* constants *)
+  let s =
+    s
+    |> String.map (function '\n' | '\r' | '\t' -> ' ' | c -> c)
+    |> strip_outer_parens
+  in
   if s = "true" then BConst true
   else if s = "false" then BConst false
-
-  (* OR: lowest precedence *)
   else
-    match split_top_level " OR " s with
+    match split_at_keyword ["OR"; "or"] s with
     | Some (l, r) -> Or (parse_bexp l, parse_bexp r)
     | None ->
-
-  (* AND *)
-    match split_top_level " AND " s with
+    match split_at_keyword ["AND"; "and"] s with
     | Some (l, r) -> And (parse_bexp l, parse_bexp r)
     | None ->
-
-  (* NOT *)
-    if String.length s >= 3 && String.sub s 0 3 = "NOT" then
+    if keyword_at s 0 "NOT" || keyword_at s 0 "not" then
       Not (parse_bexp (String.sub s 3 (String.length s - 3)))
-    else
+    else if s <> "" && String.for_all is_ident_char s then
       BVar s
+    else
+      failwith ("Malformed boolean condition: '" ^ s ^ "'")
 
-
-    
-(*helper to split then/else: *)
+(* Split "If c then P else Q" into (c, P, Q).
+   Ifs may be nested in either branch. An "else" belongs to the nearest
+   preceding If that does not have one yet, so
+       If a then If b then P else Q else R
+   means
+       If a then (If b then P else Q) else R.
+   Parentheses can be used to group branches; text inside parentheses and
+   inside <...> blocks is skipped when looking for then/else. *)
 let split_if s =
   let s = String.trim s in
-  if not (String.length s >= 2 && String.sub s 0 2 = "If") then
-    failwith ("Malformed If expression: " ^ s);
-
-  let after_if = String.sub s 2 (String.length s - 2) |> String.trim in
-
-  let len = String.length after_if in
-  let depth = ref 0 in
-  let then_pos = ref None in
-  let else_pos = ref None in
-
-  let i = ref 0 in
-  while !i < len do
-    let c = after_if.[!i] in
-    if c = '(' then incr depth
-    else if c = ')' then decr depth
-    else if !depth = 0 then begin
-      if !then_pos = None &&
-         !i + 6 <= len &&
-         String.sub after_if !i 6 = " then "
-      then then_pos := Some !i;
-
-      if !then_pos <> None &&
-         !else_pos = None &&
-         !i + 6 <= len &&
-         String.sub after_if !i 6 = " else "
-      then else_pos := Some !i
-    end;
-    incr i
-  done;
-
-  match !then_pos, !else_pos with
-  | Some t, Some e ->
-      let cond = String.sub after_if 0 t |> String.trim in
-      let then_part =
-        String.sub after_if (t + 6) (e - (t + 6)) |> String.trim
+  if not (if_keyword_at s 0) then failwith ("Malformed If expression: " ^ s);
+  let n = String.length s in
+  let then_pos =
+    scan_top_level s (fun i -> if keyword_at s i "then" then Some i else None)
+  in
+  match then_pos with
+  | None -> failwith ("Malformed If expression (no 'then'): " ^ s)
+  | Some t ->
+      let open_ifs = ref 0 in
+      let else_pos =
+        scan_top_level s (fun i ->
+          if i < t + 4 then None
+          else if if_keyword_at s i then (incr open_ifs; None)
+          else if keyword_at s i "else" then
+            if !open_ifs = 0 then Some i else (decr open_ifs; None)
+          else None)
       in
-      let else_part =
-        String.sub after_if (e + 6) (len - (e + 6)) |> String.trim
-      in
-      (cond, then_part, else_part)
-  | _ ->
-      failwith ("Malformed If expression: " ^ s)
+      match else_pos with
+      | None -> failwith ("Malformed If expression (no 'else'): " ^ s)
+      | Some e ->
+          let cond = String.sub s 2 (t - 2) |> String.trim in
+          let then_part = String.sub s (t + 4) (e - t - 4) |> String.trim in
+          let else_part = String.sub s (e + 4) (n - e - 4) |> String.trim in
+          if cond = "" then failwith ("Malformed If expression (empty condition): " ^ s);
+          (cond, then_part, else_part)
+
+(* Split a process at its top-level '|' operators. Text inside parentheses
+   and <...> blocks is not split. An If that is not in parentheses extends as
+   far to the right as possible, so no split happens after a top-level If:
+       P | If c then Q | R else S    =    P | (If c then (Q | R) else S)   *)
+let split_parallel s =
+  let parts = ref [] and last = ref 0 in
+  ignore
+    (scan_top_level s (fun i ->
+       if if_keyword_at s i then Some ()
+       else begin
+         if s.[i] = '|' then begin
+           parts := String.sub s !last (i - !last) :: !parts;
+           last := i + 1
+         end;
+         None
+       end));
+  List.rev (String.sub s !last (String.length s - !last) :: !parts)
+  |> List.map String.trim
+  |> List.filter (fun x -> x <> "")
 
     
 (* ---------------- Parser for input format ---------------- *)
@@ -1473,22 +1538,19 @@ let parse_pbit (s : string) : (string * float * int) option =
 
 (* Updated parse_proc *)
 let rec parse_proc (s : string) : proc =
-  let s = String.trim s in
-  if s = "0" then Nil
-  else if String.length s >= 2 && String.sub s 0 2 = "If" then
+  let s = strip_outer_parens s in
+  if s = "" then failwith "Empty process"
+  else if s = "0" then Nil
+  else
+  match split_parallel s with
+  | _ :: _ :: _ as parts -> parse_parallel parts
+  | _ ->
+  if if_keyword_at s 0 then
      let (cond_str, then_str, else_str) = split_if s in
      let cond = parse_bexp cond_str in
      let p_then = parse_proc then_str in
      let p_else = parse_proc else_str in
      If (cond, p_then, p_else)
-  else if String.contains s '|' then
-  let parts =
-    String.split_on_char '|' s
-    |> List.map String.trim
-    |> List.filter (fun x -> x <> "")
-  in
-  parse_parallel parts
-  
   else
     (* gate forms *)
     try
@@ -1594,6 +1656,8 @@ let rec parse_proc (s : string) : proc =
                 let lpar = String.index s '(' in
                 let rpar = String.index_from s lpar ')' in
                 let chan = String.sub s 0 lpar |> String.trim in
+                if chan = "" || not (String.for_all is_ident_char chan) then
+                  failwith ("Malformed input prefix (bad channel name): " ^ s);
                 let var =
                   String.sub s (lpar + 1) (rpar - lpar - 1)
                   |> String.trim
@@ -1779,15 +1843,15 @@ let example2 =
 (* Example 3: X gate *)
 let example3 =
   Par(
-    Out("a","b",m, Nil),
-    X("a", Nil)
+    Out("a1","b",m, Nil),
+    X("a1", Nil)
   )
 
 (*Example 4: H gate*)
 let example4 =
   Par(
-    Out("a","b",m, Nil),
-    H("a", Nil)
+    Out("a1","b",m, Nil),
+    H("a1", Nil)
   )
 
 (*Example 5: If*)

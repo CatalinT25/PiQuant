@@ -46,19 +46,19 @@ let handle_command s =
       Printf.printf "Set %s = %b\n%!" name b;
       true
   | [":example1"] ->
-      Printf.printf "Example1 start: %s\n%!" (string_of_proc Pi3.example1);
+      Printf.printf "Example1 - simple measurement: %s\n%!" (string_of_proc Pi3.example1);
       Pi3.run_all_branches Pi3.example1;
       true
   | [":example2"] ->
-      Printf.printf "Example2 start: %s\n%!" (string_of_proc Pi3.example2);
+      Printf.printf "Example2 - X gate, then measurement: %s\n%!" (string_of_proc Pi3.example2);
       Pi3.run_all_branches Pi3.example2;
-      true   
+      true
   | [":example3"] ->
-      Printf.printf "Example2 start: %s\n%!" (string_of_proc Pi3.example3);
+      Printf.printf "Example3 - X gate: %s\n%!" (string_of_proc Pi3.example3);
       Pi3.run_all_branches Pi3.example3;
-      true  
+      true
   | [":example4"] ->
-      Printf.printf "Example2 start: %s\n%!" (string_of_proc Pi3.example4);
+      Printf.printf "Example4 - H gate: %s\n%!" (string_of_proc Pi3.example4);
       Pi3.run_all_branches Pi3.example4;
       true
   | [":pbit1"] ->
@@ -87,10 +87,14 @@ let read_complete_input prompt =
   let buffer = Buffer.create 256 in
   Buffer.add_string buffer first;
   Buffer.add_char buffer '\n';
-  let left = count_char first '<' in
-  let right = count_char first '>' in
-  let rec loop cur_left cur_right =
-    if cur_left <= cur_right then Buffer.contents buffer
+  (* Number of unclosed '<' and '(' in a line (may be negative). *)
+  let open_angles line = count_char line '<' - count_char line '>' in
+  let open_parens line = count_char line '(' - count_char line ')' in
+  (* Keep reading while a matrix block <...> or a parenthesised group (...)
+     is still open, so matrices and long (nested) If expressions can span
+     several lines. *)
+  let rec loop angles parens =
+    if angles <= 0 && parens <= 0 then Buffer.contents buffer
     else
       begin
         Printf.printf "... %!";  (* simple continuation prompt *)
@@ -98,15 +102,13 @@ let read_complete_input prompt =
         | line ->
             Buffer.add_string buffer line;
             Buffer.add_char buffer '\n';
-            let l = cur_left + (count_char line '<') in
-            let r = cur_right + (count_char line '>') in
-            loop l r
+            loop (angles + open_angles line) (parens + open_parens line)
         | exception End_of_file ->
             (* treat EOF as end of input *)
             Buffer.contents buffer
       end
   in
-  loop left right
+  loop (open_angles first) (open_parens first)
 
 
 
