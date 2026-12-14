@@ -23,9 +23,10 @@ probability of each measurement branch.
 3. [Running the interpreter](#3-running-the-interpreter)
 4. [Input syntax](#4-input-syntax)
 5. [Examples from the paper](#5-examples-from-the-paper)
-6. [Known limitations](#6-known-limitations)
-7. [Repository layout](#7-repository-layout)
-8. [Citing](#8-citing)
+6. [p-bits (probabilistic bits)](#6-p-bits-probabilistic-bits)
+7. [Known limitations](#7-known-limitations)
+8. [Repository layout](#8-repository-layout)
+9. [Citing](#9-citing)
 
 ---
 
@@ -97,8 +98,8 @@ dune exec ./interp.exe
 
 A banner appears, followed by the `PiQuant>` prompt. Type or paste a process
 and press Enter. Input can span several lines: the interpreter keeps reading
-(the prompt changes to `...`) until every `<` has a matching `>` and every `(`
-has a matching `)`. To type a long `If` over several lines, wrap it in
+(the prompt changes to `...`) until every `<` has a matching `>`, every `(`
+has a matching `)` and every `[` has a matching `]`. To type a long `If` over several lines, wrap it in
 parentheses.
 
 Press **Ctrl-D** to quit.
@@ -131,6 +132,11 @@ appear before the output.
 | `:example2` | Apply X to \|1⟩, then measure |
 | `:example3` | Apply X to \|+⟩. The state does not change, because X\|+⟩ = \|+⟩ |
 | `:example4` | Apply H to \|+⟩, which gives \|0⟩ |
+| `:pbit1` | Measure a p-bit with `x(xr)`, which keeps the time (see [p-bits](#6-p-bits-probabilistic-bits)) |
+| `:pbit2` | Measure a p-bit with `x{xr}`, which drops the time |
+| `:pbit3` | Evaluate `Inp` on two coupled p-bits three times, then `HALT` |
+| `:seed <n>` | Seed the random numbers used by p-bit updates, so a run can be repeated |
+| `:maxsteps <n>` | Stop every reduction path after `n` steps (default 1000) |
 
 At start-up the store contains `flag = false`.
 
@@ -348,7 +354,91 @@ several lines:
 Since `a` is true and `b` is false, the inner `else` runs, and the result is
 `x0` in state |1⟩.
 
-## 6. Known limitations
+## 6. p-bits (probabilistic bits)
+
+A p-bit is a classical bit that flips at random. Its bias depends on the other
+p-bits it is coupled to. PiQuant represents a p-bit as a process that holds its
+current value and the time at which it took that value.
+
+### Syntax
+
+| Form | Meaning |
+|------|---------|
+| `x[m,t]` | p-bit `x` with value `m` (the integer `-1` or `1`) at integer time `t` |
+| `x(xr).P` | Measure p-bit `x` and broadcast its value **and time** on channel `xr` |
+| `x{xr}.P` | Measure p-bit `x` and broadcast its value only |
+| `Inp[h, j, x1, …, xn].P` | Update p-bits `x1 … xn` together. `h` is the bias vector, `j` the coupling matrix |
+| `HALT(k)` | Written right after an `Inp`. Stops that `Inp` after `k` evaluations |
+
+`h` is written `[h1, …, hn]`. `j` is written row by row as
+`[[j11, …, j1n], …, [jn1, …, jnn]]`. The entries are real numbers. For
+example:
+
+```
+x1[1,0] | x2[-1,0] | Inp[[0.5, -0.5], [[0, 1], [1, 0]], x1, x2].HALT(3).0
+```
+
+### Rules
+
+* **Measurement, keeping the time.** `x[m,t] | x(xr).P` → `!xr[m,t] | P`
+* **Measurement, dropping the time.** `x[m,t] | x{xr}.P` → `!xr[m] | P`
+
+  In both cases the p-bit is used up, and `xr` names the channel of the
+  broadcast. `xr` is not a variable bound in `P`.
+* **Interaction (one evaluation of `Inp`).**
+  `x1[m1,t1] | … | xn[mn,t1] | Inp[h, j, x1, …, xn].P` →
+  `x1[m1',t1+1] | … | xn[mn',t1+1] | Inp[h, j, x1, …, xn].P`, where
+
+  ```
+  m_i' = sgn( tanh(I_i(t1)) − r )
+  I_i(t1) = h_i + Σ_{l ≠ i} j_il · m_l
+  ```
+
+  `r` is drawn uniformly from (−1, 1), separately for every p-bit at every
+  evaluation. So `m_i'` is 1 with probability (1 + tanh I_i) / 2. Every
+  `I_i(t1)` uses the values at time `t1`: all p-bits update at once. The
+  diagonal of `j` is not used. `sgn` returns the integer −1 or 1. Its argument
+  is 0 with probability 0, and that case gives 1.
+
+  `Inp` fires only when each of `x1 … xn` is present exactly once and all are
+  at the same time `t1`.
+* **`HALT(k)`.** Each evaluation lowers the count by one, so every step shows
+  in the output:
+
+  ```
+  Inp[…].HALT(k).P   →  (updated p-bits) | Inp[…].HALT(k-1).P     for k ≥ 2
+  Inp[…].HALT(1).P   →  (updated p-bits) | P
+  Inp[…].HALT(0).P   →  P
+  ```
+
+  After `k` evaluations the p-bits are at time `t1 + k`, the `Inp` is gone,
+  and `P` runs.
+
+### How the interpreter runs p-bits
+
+* **One sampled path.** For a qubit measurement the interpreter follows every
+  outcome. For a p-bit update it draws `r` and follows only that outcome, shown
+  as a single branch with probability 1. Use `:seed <n>` to repeat a run
+  exactly.
+* **`Inp` before measurement.** If an `Inp` can be evaluated, it goes before
+  any p-bit measurement. A measurement in parallel with a network that has a
+  `HALT` therefore reads the values after the last evaluation. To measure at a
+  set point, put the measurement after `HALT(k)`, as in
+  `Inp[…].HALT(k).(x1(r1).0 | x2{r2}.0)`.
+* **`Inp` without `HALT`.** It can be evaluated forever. The interpreter stops
+  each path after `:maxsteps` reductions (1000 by default) and prints a
+  message.
+* **Reserved names.** A p-bit cannot be called `H`, `X`, `Y`, `Z`, `CNOT`,
+  `SWAP`, `Inp` or `HALT`, because those names start other forms.
+
+### Examples
+
+| File | Program | Result |
+|------|---------|--------|
+| `10_pbit_measure.pq` | `x[1,3] \| x(xr).0 \| y[-1,5] \| y{yr}.0` | `!xr[1,3]` and `!yr[-1]` |
+| `11_pbit_network_halt.pq` | Three coupled p-bits. `Inp` is evaluated 4 times, then the p-bits are measured | Seeded with `:seed 42`: `!r1[1,4]`, `!r2[-1,4]`, `!r3[1]` |
+
+## 7. Known limitations
 
 Section 6.2 of the paper lists these limitations:
 
@@ -369,18 +459,18 @@ Testing found these further issues in the current code:
 * A process cannot follow an `If` with `.`: `(If … ).P` is rejected. Put `P`
   inside both branches, or in parallel.
 
-## 7. Repository layout
+## 8. Repository layout
 
 | File | Purpose |
 |------|---------|
 | `pi3.ml` | Core: process syntax tree, gates, density-matrix operations, measurement, reduction rules, parser, built-in examples |
 | `interp.ml` | The interactive interpreter (`interp.exe`) |
 | `dune`, `dune-project` | Build configuration |
-| `examples/` | The examples from Section 6.1 of the paper and the BB84 program from §5.10, one file each |
+| `examples/` | The examples from Section 6.1 of the paper, the BB84 program from §5.10, and two p-bit examples, one file each |
 | `repl.ml` | Older alternative REPL. It is not built and no longer compiles against `pi3.ml` |
 | `pi3_bkup` | Older backup of the core module. It is not built |
 
-## 8. Citing
+## 9. Citing
 
 ```bibtex
 @misc{toma2026piquant,
